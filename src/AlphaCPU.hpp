@@ -634,6 +634,15 @@ private:
     int irq_h_timer[6]; /**< Timers for delayed IRQ_H[0:5] assertion */
   } state; /**< Determines CPU state that needs to be saved to the state file */
 
+  // Would execute()'s interrupt check deliver something right now (outside
+  // PALmode)? With the VMS PALcode replacement always "maybe": it decides.
+  inline bool int_deliverable() const {
+    return state.pal_vms || (state.eien & state.eir) ||
+           (state.sien & state.sir) ||
+           (state.asten &&
+            (state.aster & state.astrr & ((1 << (state.cm + 1)) - 1)));
+  }
+
   // Entry survives every tbia/tbiap since it was filled.
   template <class E> inline bool tb_live(int t, const E &e) const {
     return e.valid && e.gen_all == state.tb_gen_all[t] &&

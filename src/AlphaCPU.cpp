@@ -635,6 +635,15 @@ void CAlphaCPU::jit_run(int budget) {
     const u64 start_virt = state.pc;
     const u32 start_asn = (u32)state.asn;
 
+    // Most polls find nothing to deliver (the line is masked, or already
+    // gone). Settle that here instead of interpreting up to the next branch.
+    // Clear first: a line raised meanwhile sets the flag again.
+    if (state.check_int && !(start_virt & 1)) {
+      state.check_int = false;
+      if (int_deliverable())
+        state.check_int = true;
+    }
+
     // Resolve the block's physical start side-effect-free (FAKE = no fault, no
     // TB fill) so execute() stays the sole I-stream fetcher; covers
     // superpage/KSEG (no TB entry). phys validates a compiled block vs the live
@@ -2301,11 +2310,13 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
   if ((function & 0xc0) == 0x40) {
     if (function & 2) {
       cpu->state.aster = (int)(value >> 5) & 0xf;
-      cpu->state.check_int = true;
+      if (cpu->int_deliverable())
+        cpu->state.check_int = true;
     }
     if (function & 4) {
       cpu->state.astrr = (int)(value >> 9) & 0xf;
-      cpu->state.check_int = true;
+      if (cpu->int_deliverable())
+        cpu->state.check_int = true;
     }
     if (function & 8)
       cpu->state.ppcen = (int)(value >> 1) & 1;
@@ -2335,12 +2346,12 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
   case 0x09: // CM (current mode)
     cpu->state.cm = (int)(value >> 3) & 3;
     cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
-    cpu->state.check_int = true;
+    if (cpu->int_deliverable())
+      cpu->state.check_int = true;
     break;
   case 0x0b: // IER_CM: write CM, then fall into IER
     cpu->state.cm = (int)(value >> 3) & 3;
     cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
-    cpu->state.check_int = true;
     [[fallthrough]];
   case 0x0a: // IER
     cpu->state.asten = (int)(value >> 13) & 1;
@@ -2349,11 +2360,13 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
     cpu->state.cren = (int)(value >> 31) & 1;
     cpu->state.slen = (int)(value >> 32) & 1;
     cpu->state.eien = (int)(value >> 33) & 0x3f;
-    cpu->state.check_int = true; // newly enabled pending ints must be polled
+    if (cpu->int_deliverable()) // newly enabled pending ints must be polled
+      cpu->state.check_int = true;
     break;
   case 0x0c: // SIRR (software interrupt request)
     cpu->state.sir = (int)(value >> 13) & 0xfffe;
-    cpu->state.check_int = true;
+    if (cpu->int_deliverable())
+      cpu->state.check_int = true;
     break;
   case 0x11: // I_CTL (terminator; mirrors DO_HW_MTPR)
     cpu->state.i_ctl_other =
