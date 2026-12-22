@@ -34,6 +34,7 @@
 #include "StdAfx.hpp"
 #ifdef ES40_JIT
 #include "jit/jitengine.hpp"
+
 #endif
 #include "AliM1543C.hpp"
 #include "TraceEngine.hpp"
@@ -144,6 +145,11 @@ void CAlphaCPU::init() {
 #ifdef ES40_JIT
   if (!m_jit)
     m_jit = new CJitEngine((int)state.iProcNum);
+  if (!axp_code_pages) { // code-page write tracking (jit/codewatch.hpp)
+    // dram_size is not set yet here: size from the system's memory bits
+    axp_code_npages = ((U64(1) << cSystem->get_memory_bits()) >> 13) + 1;
+    axp_code_pages = (uint8_t *)calloc((size_t)axp_code_npages, 1);
+  }
   {
     // Tell the JIT the byte offsets (from `this`) of the fields its inline load
     // fast path reads, so compiled code can address them via [cpu + offset].
@@ -188,6 +194,8 @@ void CAlphaCPU::init() {
   state.wait_for_start = (state.iProcNum == 0) ? false : true;
   skip_memtest_hack = myCfg->get_bool_value("skip_memtest_hack", false);
   icache_enabled = true;
+  // (re)start: memory may have been reloaded, so make the JIT flush for real
+  __atomic_fetch_add(&axp_code_write_seq, 1, __ATOMIC_RELEASE);
   flush_icache();
 
   tbia(ACCESS_READ);
@@ -249,6 +257,8 @@ void CAlphaCPU::ResetForSystemReset() {
 
   state.wait_for_start = (state.iProcNum == 0) ? false : true;
   icache_enabled = true;
+  // (re)start: memory may have been reloaded, so make the JIT flush for real
+  __atomic_fetch_add(&axp_code_write_seq, 1, __ATOMIC_RELEASE);
   flush_icache();
 
   tbia(ACCESS_READ);
@@ -426,8 +436,35 @@ void CAlphaCPU::jit_note_asn_change() {
 
 #ifdef ES40_JIT
 void CAlphaCPU::jit_flush_blocks() {
-  if (m_jit)
+  if (!m_jit)
+    return;
+  // Only a write to a page holding compiled code can make compiled code
+  // stale; otherwise the flush keeps every block and chain (see codewatch).
+  const u64 seq = axp_code_seq();
+  if (seq != m_jit_seen_seq || !axp_code_pages) {
+    m_jit_seen_seq = seq;
     m_jit->flush();
+  } else
+    m_jit->flush_clean();
+}
+
+// Mark the physical pages a just-compiled block was built from. A page that
+// becomes a code page loses any cached direct-store pointer on every CPU, so
+// later stores to it go through a path that notes the write.
+void CAlphaCPU::jit_mark_code(u64 phys, u32 n_instr) {
+  if (!axp_code_pages || !n_instr)
+    return;
+  bool fresh = false;
+  const u64 e = (phys + 4 * (u64)n_instr - 1) >> 13;
+  for (u64 p = phys >> 13; p <= e && p < axp_code_npages; ++p)
+    if (!axp_code_pages[p]) {
+      axp_code_pages[p] = 1;
+      fresh = true;
+    }
+  if (fresh)
+    for (int c = 0; c < cSystem->get_cpu_num(); ++c)
+      if (cSystem->get_cpu(c))
+        cSystem->get_cpu(c)->flush_data_page_cache();
 }
 
 // ASM-bit-clear icache flush (process/ASN switch, ITB_IAP): keep the global PAL
@@ -435,7 +472,8 @@ void CAlphaCPU::jit_flush_blocks() {
 // JIT cost in PAL-heavy code).
 void CAlphaCPU::jit_flush_blocks_asm() {
   if (m_jit)
-    m_jit->flush_non_global();
+    m_jit->flush_non_global(axp_code_seq() != m_jit_seen_seq ||
+                            !axp_code_pages);
 }
 
 static u32 jit_compile_threshold() {
@@ -446,6 +484,39 @@ static u32 jit_compile_threshold() {
   }();
   return t;
 }
+
+#ifdef AXP_JIT_WHY
+// Diagnostic guest-PC histogram (weighted by instructions), dumped with the
+// [WHY] line every 2 s and reset.
+static u64 whyh_pc[1 << 16], whyh_n[1 << 16];
+static inline void why_hist(u64 pc, u64 n) {
+  u32 h = (u32)((pc >> 2) * 0x9E3779B1u) >> 16;
+  for (int k = 0; k < 8; ++k, h = (h + 1) & 0xffff) {
+    if (whyh_pc[h] == pc || whyh_n[h] == 0) {
+      whyh_pc[h] = pc;
+      whyh_n[h] += n;
+      return;
+    }
+  }
+}
+static void why_dump() {
+  printf("[WHYPC]");
+  for (int r = 0; r < 20; ++r) {
+    int bi = -1;
+    for (int i = 0; i < (1 << 16); ++i)
+      if (whyh_n[i] && (bi < 0 || whyh_n[i] > whyh_n[bi]))
+        bi = i;
+    if (bi < 0)
+      break;
+    printf(" %llx=%llu", (unsigned long long)whyh_pc[bi],
+           (unsigned long long)whyh_n[bi]);
+    whyh_n[bi] = 0;
+  }
+  printf("\n");
+  memset(whyh_n, 0, sizeof(whyh_n));
+  memset(whyh_pc, 0, sizeof(whyh_pc));
+}
+#endif
 
 void CAlphaCPU::jit_run(int budget) {
   if (m_jit)
@@ -616,7 +687,8 @@ void CAlphaCPU::jit_run(int budget) {
     // Hot path: virtual+ASN lookup, phys-validated (skipped on a translation
     // miss).
     CJitEngine::JitBlock *b =
-        have_phys ? m_jit->lookup(start_virt, start_asn) : nullptr;
+        have_phys ? m_jit->lookup_phys(start_virt, start_asn, start_phys)
+                  : nullptr;
     if (have_phys && !b) // lazy-flushed survivor? hash-revalidate in place (no
                          // interpreted pass)
       b = m_jit->revalidate_flushed(start_virt, start_asn, start_phys,
@@ -1204,6 +1276,9 @@ void CAlphaCPU::jit_run(int budget) {
       // the legacy speed calibration). state.cc (RPCC) is no longer advanced
       // per-instruction. wall-clock * cpu_hz at the jit_run boundary above, so
       // a hot compiled loop can't run the cycle counter ahead of real time
+#ifdef AXP_JIT_WHY
+      why_hist(start_virt, done);
+#endif
       state.instruction_count += done;
       cc_large += (u64)done * cc_per_instruction;
       budget -= done;
@@ -1226,6 +1301,32 @@ void CAlphaCPU::jit_run(int budget) {
     m_link_from = nullptr;
     u32 n = 0;
     u64 expected = start_virt;
+#ifdef AXP_JIT_WHY
+    // Diagnostic: why does this dispatch run interpreted? Weighted by the
+    // number of instructions the interpreter then runs.
+    int why;
+    if (!have_phys)
+      why = 0;
+    else if (!b)
+      why = 1;
+    else if (!b->compiled)
+      why = 2;
+    else if (!b->code)
+      why = 3;
+    else if (b->phys != start_phys)
+      why = 4;
+    else if ((int)b->prefix_len > budget)
+      why = 5;
+    else if (state.check_int || state.check_timers)
+      why = 6;
+    else if ((b->tag & 1) && !state.sde)
+      why = 7;
+    else
+      why = 8;
+    u32 why_ins = 0xffffffff;
+    if (have_phys && start_phys + 4 <= dram_size)
+      why_ins = *(const u32 *)((const u8 *)dram_ptr + start_phys);
+#endif
 #ifdef JIT_STATS
     const uint64_t _interp_t0 = jit_rdtsc();
 #endif
@@ -1244,6 +1345,45 @@ void CAlphaCPU::jit_run(int budget) {
 #endif
     // Record only translatable block starts (a translation miss left have_phys
     // false).
+#ifdef AXP_JIT_WHY
+    {
+      static u64 wn[9], we[9], op_n[64], op_sub[16], tot, last_print;
+      why_hist(start_virt, n);
+      wn[why] += n;
+      we[why]++;
+      tot += n;
+      if (why == 3 && why_ins != 0xffffffff) {
+        op_n[why_ins >> 26] += n;
+        if ((why_ins >> 26) == 0x18)
+          op_sub[(why_ins >> 12) & 0xf] += n;
+      }
+      const u64 now_s = (u64)time(nullptr);
+      if (now_s - last_print >= 2) {
+        last_print = now_s;
+        printf("[WHY] t=%ld ic=%llu tot=%llu", (long)now_s,
+               (unsigned long long)state.instruction_count,
+               (unsigned long long)tot);
+        for (int i = 0; i < 9; ++i)
+          printf(" r%d=%llu/%llu", i, (unsigned long long)wn[i],
+                 (unsigned long long)we[i]);
+        printf(" |itb=%llu flush=%llu fng=%llu rehash=%llu",
+               (unsigned long long)m_jit->why_itb,
+               (unsigned long long)m_jit->why_flush,
+               (unsigned long long)m_jit->why_fng,
+               (unsigned long long)m_jit->why_rehash);
+        printf(" |op3");
+        for (int i = 0; i < 64; ++i)
+          if (op_n[i])
+            printf(" %02x=%llu", i, (unsigned long long)op_n[i]);
+        printf(" |misc");
+        for (int i = 0; i < 16; ++i)
+          if (op_sub[i])
+            printf(" %x=%llu", i, (unsigned long long)op_sub[i]);
+        printf("\n");
+        why_dump();
+      }
+    }
+#endif
     if (have_phys && state.pc != expected) {
       CJitEngine::JitBlock *nb =
           m_jit->record(start_virt, start_phys, start_asn, start_asm, n,
@@ -1265,6 +1405,8 @@ void CAlphaCPU::jit_run(int budget) {
             (void *)&CAlphaCPU::jit_ftoi, (void *)&CAlphaCPU::jit_fltl,
             (void *)&CAlphaCPU::jit_fp_read, (void *)&CAlphaCPU::jit_fp_write,
             (void *)&CAlphaCPU::jit_fltv);
+      if (nb->code)
+        jit_mark_code(nb->phys, nb->hash_len);
     }
   }
 }
@@ -1848,7 +1990,8 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     phys = e.phys | (va & e.keep_mask);
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
-    dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size)
+    dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size &&
+                     !axp_is_code_page(phys))
                         ? ((u64)cpu->dram_ptr + (phys & ~U64(0x1FFF)))
                         : 0;
     dpc.cm = cpu->state.cm;
@@ -1939,7 +2082,8 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     phys = e.phys | (va & e.keep_mask);
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
-    dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size)
+    dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size &&
+                     !axp_is_code_page(phys))
                         ? ((u64)cpu->dram_ptr + (phys & ~U64(0x1FFF)))
                         : 0;
     dpc.cm = cpu->state.cm;

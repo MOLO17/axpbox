@@ -27,6 +27,7 @@
  */
 
 #include "System.hpp"
+#include "jit/codewatch.hpp"
 #include "AlphaCPU.hpp"
 #include "DPR.hpp"
 #include "Flash.hpp"
@@ -372,6 +373,7 @@ CSystem::CPCIDMAWriteGuard::~CPCIDMAWriteGuard() {
 }
 
 void CSystem::CPCIDMAWriteGuard::invalidate(u64 address, size_t bytes) {
+  axp_note_code_write(address, bytes); // DMA into a JIT code page
   if (system)
     system->cpu_clear_external_locks(address, bytes);
 }
@@ -708,6 +710,7 @@ void CSystem::WriteMem(u64 address, int dsize, u64 data,
     return;
   }
 
+  axp_note_code_write(a, (u64)(dsize / 8)); // JIT code-page tracking
   p = (u8 *)memory + a;
 
   switch (dsize) {
@@ -1717,6 +1720,7 @@ void CSystem::tig_write(u32 a, u8 data) {
  * is available, otherwise create it first.
  **/
 int CSystem::LoadROM() {
+  __atomic_fetch_add(&axp_code_write_seq, 1, __ATOMIC_RELEASE); // new code
   FILE *f;
   char *buffer;
   int i;

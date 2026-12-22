@@ -33,6 +33,8 @@
 #if !defined(__CPU_DEFS__)
 #define __CPU_DEFS__
 
+#include "jit/codewatch.hpp"
+
 /* Instruction formats */
 #define I_V_OP 26 /* opcode */
 #define I_M_OP 0x3F
@@ -189,6 +191,7 @@ static inline u64 dram_read(const char *dram_ptr, u64 phys, int dsize) {
 }
 
 static inline void dram_write(char *dram_ptr, u64 phys, int dsize, u64 data) {
+  axp_note_code_write(phys, (u64)(dsize / 8)); // JIT code-page tracking
   char *p = dram_ptr + phys;
   switch (dsize) {
   case 8:
@@ -232,6 +235,7 @@ static inline bool dram_cas64(char *p, u64 expected, u64 desired) {
 #endif
 static inline bool dram_cas(char *dram_ptr, u64 phys, u64 expected, u64 desired,
                             int size) {
+  axp_note_code_write(phys, (u64)(size / 8)); // JIT code-page tracking
   char *p = dram_ptr + phys;
   return (size == 32) ? dram_cas32(p, (u32)expected, (u32)desired)
                       : dram_cas64(p, expected, desired);
@@ -521,7 +525,10 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
           ES40_EXECUTE_END();                                                  \
         _dpc.virt_page = _dpc_vp;                                              \
         _dpc.phys_base = phys_address & ~U64(0x1FFF);                          \
-        _dpc.host_base = ((phys_address | U64(0x1FFF)) < dram_size)            \
+        /* write row: no direct host pointer to a page holding JIT code, so  \
+           compiled stores to it take the helper (which notes the write) */    \
+        _dpc.host_base = ((phys_address | U64(0x1FFF)) < dram_size &&          \
+                          !(_dpc_rw && axp_is_code_page(phys_address)))        \
                              ? ((u64)dram_ptr + (phys_address & ~U64(0x1FFF))) \
                              : 0;                                              \
         _dpc.cm = state.cm;                                                    \

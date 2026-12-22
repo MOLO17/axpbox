@@ -751,6 +751,7 @@ static const char *opcode_name(unsigned op);
 
 CJitEngine::CJitEngine(int cpu_id)
     : m_cpu_id(cpu_id), m_recorded(0), m_code_bytes(0), m_rt(nullptr) {
+  memset(m_victim, 0, sizeof(m_victim));
   memset(m_blocks, 0,
          sizeof(m_blocks)); // flush() is lazy (gen bump) -- zero the slots here
   memset(m_traces, 0,
@@ -827,6 +828,9 @@ bool CJitEngine::bytes_unchanged(const JitBlock &b, uint64_t phys_pc,
                                  const uint8_t *dram) const {
   if (b.flush_gen == m_flush_gen && b.proc_gen == m_proc_gen)
     return true;
+#ifdef AXP_JIT_WHY
+  ++const_cast<CJitEngine *>(this)->why_rehash;
+#endif
   return b.src_sum == src_hash(dram + phys_pc, b.hash_len);
 }
 
@@ -834,40 +838,59 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
                                          uint32_t asn, bool asm_global,
                                          uint32_t n_instr,
                                          const uint8_t *dram) {
-  JitBlock &b = m_blocks[index_of(virt_pc)];
+  const uint64_t set = set_of(virt_pc);
+  JitBlock *const w0 = &m_blocks[set];
+  JitBlock *const w1 = &m_blocks[set + kWayStride];
   // record() is only reached after the dispatcher validated the live physical,
   // and every returning branch below verifies the code bytes (flush-fresh or
-  // hash), so stamp the chain epoch here.
-  b.vgen = m_itb_gen + m_flush_gen;
+  // hash), so stamp the chain epoch on the way we return.
+  const uint64_t vg = m_itb_gen + m_flush_gen;
   // Still valid + matching + flush-fresh: nothing flushed us since last seen,
   // so the code can't have changed. (flush_gen-stale must NOT take this no-hash
   // path -- post-IMB needs the hash.)
-  if (b.valid && b.flush_gen == m_flush_gen && b.tag == virt_pc &&
-      (b.asm_global || (b.asn == asn && b.proc_gen == m_proc_gen)) &&
-      b.phys == phys_pc) {
-    b.n_instr = n_instr;
-    return &b;
+  for (JitBlock *c : {w0, w1})
+    if (live_for(*c, virt_pc, asn) && c->phys == phys_pc) {
+      c->vgen = vg;
+      c->n_instr = n_instr;
+      return c;
+    }
+  // Same rule, for a block compiled by another process running the same text
+  // at the same address (cross-process sharing; see revalidate path below).
+  for (JitBlock *c : {w0, w1})
+    if (c->code && c->tag == virt_pc && c->phys == phys_pc &&
+        bytes_unchanged(*c, phys_pc, dram)) {
+      c->vgen = vg;
+      c->valid = true;
+      c->flush_gen = m_flush_gen;
+      c->proc_gen = m_proc_gen;
+      if (!c->asm_global)
+        c->asn = asn;
+      c->n_instr = n_instr;
+      c->jit_body = (void *)((uint8_t *)(void *)c->code + c->body_off);
+      return c;
+    }
+  // Victim way: the one already holding this tag + phys (bytes changed), else
+  // an empty way, else a way with no compiled code, else round robin. A
+  // compiled block of another program is kept while a cold one can go.
+  JitBlock *vp;
+  if (w0->tag == virt_pc && w0->phys == phys_pc)
+    vp = w0;
+  else if (w1->tag == virt_pc && w1->phys == phys_pc)
+    vp = w1;
+  else if (!w0->valid && !w0->code)
+    vp = w0;
+  else if (!w1->valid && !w1->code)
+    vp = w1;
+  else if (!w0->code && w1->code)
+    vp = w0;
+  else if (!w1->code && w0->code)
+    vp = w1;
+  else {
+    vp = (m_victim[set] & 1) ? w1 : w0;
+    m_victim[set] ^= 1;
   }
-  // Revalidate: a flush dropped the block but kept the compiled code. If the
-  // bytes the prefix was compiled from still hash the same, reuse it instead of
-  // recompiling. Hash over hash_len, NOT the caller's n_instr --
-  // interrupt-truncated cold passes make n vary for the same block.
-  // Cross-process sharing: the compiled code depends only on the virtual PC
-  // and the source bytes (memory accesses translate with the live ASN at run
-  // time), so another process running the same text at the same address (a
-  // shared binary or library) reuses it once tag + phys + bytes match.
-  if (b.code && b.tag == virt_pc && b.phys == phys_pc &&
-      bytes_unchanged(b, phys_pc, dram)) {
-    b.valid = true;
-    b.flush_gen = m_flush_gen;
-    b.proc_gen = m_proc_gen;
-    if (!b.asm_global)
-      b.asn = asn;
-    b.n_instr = n_instr;
-    b.jit_body = (void *)((uint8_t *)(void *)b.code +
-                          b.body_off); // restore chained re-entry
-    return &b;
-  }
+  JitBlock &b = *vp;
+  b.vgen = vg;
   // New block, page remap, or modified bytes: record fresh and force a
   // recompile.
 #ifdef JIT_STATS
@@ -887,6 +910,13 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   else
     m_fresh_hash++; // source bytes changed (self-modifying code)
 #endif
+  // Same start address and physical page as the slot's previous record (it
+  // was only flushed, or the bytes changed): keep the hotness count, which is
+  // only a compile heuristic. Resetting it on every icache flush or process
+  // switch meant fork-heavy code never ran 32 times between two flushes and
+  // was interpreted forever. compile_block() hashes the bytes it compiles.
+  const uint32_t keep_cold =
+      (b.tag == virt_pc && b.phys == phys_pc) ? b.cold_runs : 0;
   b.tag = virt_pc;
   b.phys = phys_pc;
   b.asn = asn;
@@ -908,7 +938,7 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   b.prefix_len = 0;
   b.compiled = false;
   b.hot = 0; // fresh block: restart the trace-promotion counter
-  b.cold_runs = 0;
+  b.cold_runs = keep_cold;
 #ifdef JIT_REGPROF
   b.rp_hits = 0; // fresh block: restart the exec counter (resurrect/revalidate
                  // keep theirs)
@@ -926,7 +956,10 @@ CJitEngine::JitBlock *CJitEngine::revalidate_flushed(uint64_t virt_pc,
                                                      uint32_t asn,
                                                      uint64_t phys_pc,
                                                      const uint8_t *dram) {
-  JitBlock &b = m_blocks[index_of(virt_pc)];
+  JitBlock *const w = &m_blocks[set_of(virt_pc)];
+  JitBlock &b = (w[0].code && w[0].tag == virt_pc && w[0].phys == phys_pc)
+                    ? w[0]
+                    : w[kWayStride];
   // Resurrect BOTH lazy-flush survivors (flush(): valid, flush_gen-stale) AND
   // flush_non_global() drops (valid cleared). The source-hash below is the
   // guard, matching record()'s revalidate path so don't require valid flags;
@@ -982,11 +1015,15 @@ bool CJitEngine::trace_ok(TraceFragment *t, uint64_t head_live_phys,
   for (uint32_t s = 0; s < t->n_segs;
        ++s) { // ANY fused block's prefix_len can oscillate with no source/epoch
               // change (not just the head)
-    const JitBlock &sb = m_blocks[index_of(t->segs[s].guest_pc)];
-    if (sb.valid && sb.tag == t->segs[s].guest_pc &&
-        sb.prefix_len != t->segs[s].n_instr) {
-      note_trace_stale();
-      return false;
+    const JitBlock *sw = &m_blocks[set_of(t->segs[s].guest_pc)];
+    for (const JitBlock *sbp : {&sw[0], &sw[kWayStride]}) {
+      const JitBlock &sb = *sbp;
+      if (sb.valid && sb.tag == t->segs[s].guest_pc &&
+          sb.phys == t->segs[s].phys_pc &&
+          sb.prefix_len != t->segs[s].n_instr) {
+        note_trace_stale();
+        return false;
+      }
     }
   }
   if (t->vgen == m_itb_gen + m_flush_gen)
@@ -1076,6 +1113,9 @@ void CJitEngine::reclaim_code() {
 }
 
 void CJitEngine::flush() {
+#ifdef AXP_JIT_WHY
+  ++why_flush;
+#endif
   // LAZY:  don't walk 16K slots each time. Bump the generation instead: stale
   // blocks miss in lookup() and revalidate_flushed() re-hashes their source
   // bytes before they run again.
@@ -1086,12 +1126,23 @@ void CJitEngine::flush() {
                               // at the next dispatch boundary.
 }
 
+// IC flush when no page holding compiled code was written since the last
+// real flush: the code is unchanged, so keep blocks and chains. Still honour
+// the executable-memory reclaim threshold, which only flush() acts on.
+void CJitEngine::flush_clean() {
+  if (m_rt && m_code_bytes >= kReclaimBytes)
+    flush();
+}
+
 // ASM-bit-clear icache flush (process/ASN switch): drop only !asm_global
 // blocks. Global (ASM) PAL blocks are ASN-independent and must survive it. The
 // drop is SOFT, revalidate_flushed() re-hashes and resurrects the compiled code
 // on next use (no recompile, no interpret pass, unless the bytes actually
 // changed)
-void CJitEngine::flush_non_global() {
+void CJitEngine::flush_non_global(bool bytes_may_have_changed) {
+#ifdef AXP_JIT_WHY
+  ++why_fng;
+#endif
   if (m_rt && m_code_bytes >= kReclaimBytes) {
     flush();
     return;
@@ -1100,7 +1151,9 @@ void CJitEngine::flush_non_global() {
   // non-global blocks now miss in lookup() until revalidate_flushed()
   // re-hashes them, and the ITB epoch bump makes every compiled chain edge
   // re-validate through the dispatcher instead of tailing into a dropped block.
-  ++m_proc_gen;
+  if (bytes_may_have_changed)
+    ++m_proc_gen; // else: bytes are unchanged, the itb epoch below makes
+                  // every chain re-check the (possibly new) mappings
   ++m_itb_gen;
   for (int i = 0; i < kTraceEntries;
        ++i) { // a trace spanning any !asm_global segment depends on a
@@ -3445,6 +3498,17 @@ void CJitEngine::compile_block(
   b->hash_len = b->n_instr;     // freeze the hash extent (n_instr drifts)
   b->prefix_len = plen;
   m_code_bytes += csz; // track for the reclaim threshold (see flush())
+#ifdef AXP_JIT_WHY
+  {
+    printf("[JITMAP] %llx %llu %llx %u %u", (unsigned long long)(uintptr_t)fn,
+           (unsigned long long)csz, (unsigned long long)b->tag, plen,
+           (unsigned)body_off);
+    const uint32_t *w = (const uint32_t *)(dram + phys);
+    for (uint32_t k = 0; k < plen && k < 24; ++k)
+      printf(" %08x", w[k]);
+    printf("\n");
+  }
+#endif
 #ifdef JIT_STATS
   m_stat_compiled++;
   m_stat_plen_sum += plen;

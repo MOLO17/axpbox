@@ -213,8 +213,20 @@ public:
       int cpu_id = 0); // cpu_id tags the stats/diagnostic prints
   ~CJitEngine();
 
-  static inline uint64_t index_of(uint64_t virt_pc) {
-    return (virt_pc >> 2) & kIndexMask;
+  // 2-way set associative on the virtual PC: way 0 at set, way 1 at
+  // set + kWayStride. Two programs whose text sits at the same virtual
+  // address (every Tru64 executable starts near 0x120000000: sh and the
+  // expr/test it forks, say) used to evict each other's block on every
+  // switch, so neither ever reached the compile threshold.
+  static constexpr uint64_t kWayStride = (uint64_t)kCacheEntries / 2;
+  static constexpr uint64_t kSetMask = kWayStride - 1;
+  static inline uint64_t set_of(uint64_t virt_pc) {
+    return (virt_pc >> 2) & kSetMask;
+  }
+  inline bool live_for(const JitBlock &b, uint64_t virt_pc,
+                       uint32_t asn) const {
+    return b.valid && b.flush_gen == m_flush_gen && b.tag == virt_pc &&
+           (b.asm_global || (b.asn == asn && b.proc_gen == m_proc_gen));
   }
   static inline uint64_t trace_index_of(uint64_t virt_pc) {
     return (virt_pc >> 2) & kTraceIndexMask;
@@ -225,11 +237,23 @@ public:
   // blocks miss here; revalidate_flushed() resurrects them after a source-hash
   // check.
   inline JitBlock *lookup(uint64_t virt_pc, uint32_t asn) {
-    JitBlock &b = m_blocks[index_of(virt_pc)];
-    return (b.valid && b.flush_gen == m_flush_gen && b.tag == virt_pc &&
-            (b.asm_global || (b.asn == asn && b.proc_gen == m_proc_gen)))
-               ? &b
-               : nullptr;
+    JitBlock *w = &m_blocks[set_of(virt_pc)];
+    if (live_for(w[0], virt_pc, asn))
+      return &w[0];
+    if (live_for(w[kWayStride], virt_pc, asn))
+      return &w[kWayStride];
+    return nullptr;
+  }
+  // Dispatcher form: the live physical is known, so pick the way built from
+  // it (the other way may hold another program's block at the same address).
+  inline JitBlock *lookup_phys(uint64_t virt_pc, uint32_t asn,
+                               uint64_t phys_pc) {
+    JitBlock *w = &m_blocks[set_of(virt_pc)];
+    if (live_for(w[0], virt_pc, asn) && w[0].phys == phys_pc)
+      return &w[0];
+    if (live_for(w[kWayStride], virt_pc, asn) && w[kWayStride].phys == phys_pc)
+      return &w[kWayStride];
+    return nullptr;
   }
 
   // Trace tier (M0+): the global kill-switch + the trace-cache lookup.
@@ -337,7 +361,10 @@ public:
                      const uint8_t *dram, uint64_t dram_size,
                      const HelperSet &hs);
 
-  void flush_non_global(); // flush only !asm_global blocks (the ASM-bit-clear /
+  // bytes_may_have_changed: a page holding compiled code was written since
+  // the last full flush; otherwise only mappings changed.
+  void flush_non_global(bool bytes_may_have_changed = true);
+  void flush_clean(); // IC flush with no code-page write since the last one // flush only !asm_global blocks (the ASM-bit-clear /
                            // ASN icache flush)
   void reclaim_code();     // free ALL compiled code once past kReclaimBytes
                            // (cold-path only)
@@ -355,7 +382,13 @@ public:
   // (jit_indirect). Bumped on every I-stream TB invalidate (tbia/tbiap/tbis,
   // ACCESS_EXEC) ... those can remap a code page WITHOUT flushing the JIT, so a
   // chained block could run stale bytes.
+#ifdef AXP_JIT_WHY
+  uint64_t why_itb = 0, why_flush = 0, why_fng = 0, why_reval = 0,
+           why_rehash = 0, why_ind_slow = 0;
+  inline void note_itb_invalidate() { ++m_itb_gen; ++why_itb; }
+#else
   inline void note_itb_invalidate() { ++m_itb_gen; }
+#endif
   inline uint64_t vgen() const {
     return m_itb_gen + m_flush_gen;
   } // combined validation epoch
@@ -405,6 +438,7 @@ public:
 
 private:
   JitBlock m_blocks[kCacheEntries];
+  uint8_t m_victim[kCacheEntries / 2]; // per-set round-robin replacement way
   TraceFragment
       m_traces[kTraceEntries]; // M0+: the trace tier's cache (inert until M1)
   bool m_traces_enabled =

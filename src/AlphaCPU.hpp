@@ -388,6 +388,8 @@ private:
       nullptr; // JitBlock* whose successor link the dispatcher should patch
   void jit_run(int budget);    // drives the ES40_JIT lane via the interpreter
   void jit_flush_blocks();     // invalidate all discovered JIT blocks
+  void jit_mark_code(u64 phys, u32 n_instr); // code-page write tracking
+  u64 m_jit_seen_seq = 0; // axp_code_write_seq at this CPU's last real flush
   void jit_flush_blocks_asm(); // invalidate only !asm_global blocks (preserve
                                // global PAL across ASN flush)
   // Compiled-block memory helpers: load size_bits from va into *out / store
