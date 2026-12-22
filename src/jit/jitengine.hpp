@@ -14,6 +14,7 @@
 
 #include "../config_debug.hpp" // JIT_VERIFY
 #include <cstdint>
+#include <deque>
 #ifdef JIT_STATS
 #if defined(_MSC_VER)
 #include <intrin.h> // __rdtsc -- host TSC for the JIT_STATS wall-time split
@@ -56,16 +57,45 @@ public:
 
   // Reclaim executable memory once compiled code passes this many bytes, rather
   // than tearing down the asmjit runtime on every flush (see flush()).
-  static constexpr uint64_t kReclaimBytes = 32 * 1024 * 1024;
+  static constexpr uint64_t kReclaimBytes = 128 * 1024 * 1024;
 
   // Compiled block entry point. Runs the prefix on regs[0..31], calling back
   // into cpu for memory accesses; returns the number of instructions fully
   // completed
   typedef uint32_t (*JitFn)(CAlphaCPU *cpu, uint64_t *regs);
 
-  static constexpr int kLinkSlots =
-      2; // cached direct successors per block (poly-link). Instrumentation
-         // showed the thrashing fanout is EXACTLY 2; bump only if f3/f4 appear.
+  // One compiled exit with a target known at compile time. The exit jumps
+  // straight to body while epoch equals the CPU's chain epoch: within one
+  // epoch no mapping, ASN or code byte has changed, so the check covers
+  // everything the dispatcher would re-validate. Slots belong to the emitted
+  // code (never to a JitBlock, which can be reused while old code still runs)
+  // and are freed with it in reclaim_code().
+  struct LinkSlot {
+    uint64_t target; // virtual PC this exit continues at
+    uint64_t epoch;  // chain epoch body was validated under; 0 = never
+    void *body;
+  };
+  // Direct-mapped cache for computed jumps, probed inline by compiled code.
+  // Same epoch rule as LinkSlot; filled by jit_indirect().
+  struct JumpEntry {
+    uint64_t pc;
+    uint64_t epoch;
+    void *body;
+    uint64_t pad;
+  };
+  static constexpr uint32_t kJumpEntries = 4096;
+  inline void jump_cache_fill(uint64_t pc, void *body) {
+    JumpEntry &j = m_jump_cache[(pc >> 2) & (kJumpEntries - 1)];
+    j.pc = pc;
+    j.epoch = vgen();
+    j.body = body;
+  }
+  // Mirror of vgen() inside the CPU object, so compiled code reaches it with
+  // one [cpu + offset] load.
+  void set_epoch_mirror(uint64_t *p) {
+    m_epoch_mirror = p;
+    sync_epoch();
+  }
 
   struct JitBlock {
     uint64_t tag;     // start VIRTUAL PC (validity tag / key)
@@ -77,8 +107,6 @@ public:
     JitFn code; // compiled safe-prefix, or null (prologue entry, for C calls)
     void *jit_body; // chained re-entry point (after the prologue); null when
                     // not compiled
-    JitBlock *link[kLinkSlots]; // cached direct successors (poly-link,
-                                // round-robin back-patched); null = empty
 #ifdef JIT_STATS
     uint32_t link_misses; // instrumentation: per-source link-miss count,
                           // cumulative (poly-link sizing)
@@ -171,6 +199,7 @@ public:
         dpc_asn; // offsets of READ slot [0][0]
     uint32_t dpc_stride,
         dpc_mask; // direct-mapped page cache: per-slot byte stride, index mask
+    uint32_t dpc_jit_tag, dpc_jit_addend, jit_epoch;
     uint32_t dpc_write_row; // byte distance from read cache [0] to write cache
                             // [1] (store fast path)
     uint32_t state_cm, state_asn0, dram_ptr, dram_size, state_pc;
@@ -371,11 +400,12 @@ public:
   // flush() can be reached from a compiled IC_FLUSH, so it DEFERS the reclaim
   // (sets m_reclaim_pending); the dispatcher calls this at a safe point (no
   // compiled frame live) to actually free the code.
-  inline void reclaim_if_pending() {
-    if (m_reclaim_pending) {
-      m_reclaim_pending = false;
-      reclaim_code();
-    }
+  inline bool reclaim_if_pending() {
+    if (!m_reclaim_pending)
+      return false;
+    m_reclaim_pending = false;
+    reclaim_code();
+    return true;
   }
 
   // ITB-generation counter for the indirect-chain staleness check
@@ -385,9 +415,12 @@ public:
 #ifdef AXP_JIT_WHY
   uint64_t why_itb = 0, why_flush = 0, why_fng = 0, why_reval = 0,
            why_rehash = 0, why_ind_slow = 0;
-  inline void note_itb_invalidate() { ++m_itb_gen; ++why_itb; }
+  inline void note_itb_invalidate() { ++m_itb_gen; ++why_itb; sync_epoch(); }
 #else
-  inline void note_itb_invalidate() { ++m_itb_gen; }
+  inline void note_itb_invalidate() {
+    ++m_itb_gen;
+    sync_epoch();
+  }
 #endif
   inline uint64_t vgen() const {
     return m_itb_gen + m_flush_gen;
@@ -437,6 +470,17 @@ public:
 #endif
 
 private:
+  inline void sync_epoch() {
+    if (m_epoch_mirror)
+      *m_epoch_mirror = vgen();
+  }
+  LinkSlot *new_link(uint64_t target) {
+    m_links.push_back({target, 0, nullptr});
+    return &m_links.back(); // deque: addresses stay valid
+  }
+  uint64_t *m_epoch_mirror = nullptr;
+  std::deque<LinkSlot> m_links;
+  alignas(64) JumpEntry m_jump_cache[kJumpEntries] = {};
   JitBlock m_blocks[kCacheEntries];
   uint8_t m_victim[kCacheEntries / 2]; // per-set round-robin replacement way
   TraceFragment
@@ -446,7 +490,7 @@ private:
   int m_cpu_id;
   uint64_t m_recorded;
   uint64_t m_itb_gen =
-      0; // current ITB generation (bumped on every I-stream TB invalidate)
+      1; // (starts at 1: epoch 0 marks empty link slots) current ITB generation (bumped on every I-stream TB invalidate)
   uint64_t m_proc_gen = 0;  // bumped by flush_non_global() (lazy ASM-clear drop)
   uint64_t m_flush_gen = 0; // current icache-flush generation (bumped by
                             // flush(); lazy IC_FLUSH/IMB)

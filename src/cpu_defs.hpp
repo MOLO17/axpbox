@@ -535,6 +535,7 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
         _dpc.asn = state.asn0;                                                 \
         _dpc.gen = dpc_gen;                                                    \
         _dpc.valid = true;                                                     \
+        _dpc.jit_sync();                                                       \
       }                                                                        \
     } else {                                                                   \
       /* PAL privileged access (NO_CHECK, VPTE, ALT, etc) — skip cache */    \

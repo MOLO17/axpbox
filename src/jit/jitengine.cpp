@@ -928,8 +928,6 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   b.code = nullptr;
   b.jit_body =
       nullptr; // not compiled yet -> cached links to us must miss until compile
-  for (int i = 0; i < kLinkSlots; ++i)
-    b.link[i] = nullptr; // no cached successors yet
 #ifdef JIT_STATS
   b.link_misses = 0;
   b.link_fanout =
@@ -1097,6 +1095,9 @@ void CJitEngine::reclaim_code() {
   delete (asmjit::JitRuntime *)m_rt;
   m_rt = new asmjit::JitRuntime();
   m_code_bytes = 0;
+  m_links.clear(); // only the code just freed pointed at them
+  ++m_itb_gen;     // jump-cache entries point into it: stale from here on
+  sync_epoch();
   m_reclaim_pending =
       false; // a reclaim (cold-path or deferred) satisfies any pending request
   for (int i = 0; i < kCacheEntries; ++i) {
@@ -1120,6 +1121,7 @@ void CJitEngine::flush() {
   // blocks miss in lookup() and revalidate_flushed() re-hashes their source
   // bytes before they run again.
   ++m_flush_gen;
+  sync_epoch();
   if (m_rt && m_code_bytes >= kReclaimBytes)
     m_reclaim_pending = true; // DEFER: reclaim frees all code -- unsafe from a
                               // compiled IC_FLUSH; reclaim_if_pending() does it
@@ -1155,6 +1157,7 @@ void CJitEngine::flush_non_global(bool bytes_may_have_changed) {
     ++m_proc_gen; // else: bytes are unchanged, the itb epoch below makes
                   // every chain re-check the (possibly new) mappings
   ++m_itb_gen;
+  sync_epoch();
   for (int i = 0; i < kTraceEntries;
        ++i) { // a trace spanning any !asm_global segment depends on a
               // soft-dropped block -> drop it too
@@ -1291,6 +1294,33 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
 
   auto aq = [&](int k) { return x86::gpq(gpa[k]); };
   auto ad = [&](int k) { return x86::gpd(gpa[k]); };
+  // Slow paths go to the cold section, so hot code stays dense and falls
+  // straight through. asmjit only resolves a jump between sections if its label
+  // is not bound yet, so emit the cold part BEFORE binding the hot label it
+  // returns to.
+  CodeHolder *const holder = a.code();
+  auto to_cold = [&]() { (void)a.section(holder->section_by_id(1)); };
+  auto to_hot = [&]() { (void)a.section(holder->section_by_id(0)); };
+  // Data page cache probe. In: RDX = va (preserved). Out: R11 = host - va, so
+  // the access is [r11 + rdx]. Clobbers RAX/R10. Misaligned, wrong page, not
+  // DRAM and flushed slots all fail the first compare; the second checks
+  // {cm, asn0} (adjacent in state).
+  auto emit_probe = [&](const Label &slow, bool write, int amask) {
+    const uint32_t row = write ? m_off.dpc_write_row : 0;
+    a.mov(x86::r11, x86::rdx);
+    a.shr(x86::r11, imm(13 - 6));
+    a.and_(x86::r11d, imm((int)(m_off.dpc_mask << 6)));
+    a.mov(x86::r10, x86::rdx);
+    a.and_(x86::r10, imm(-0x2000 | amask));
+    a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_jit_tag),
+          x86::r10);
+    a.jne(slow);
+    a.mov(x86::rax, x86::qword_ptr(x86::rbp, m_off.state_cm));
+    a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_cm), x86::rax);
+    a.jne(slow);
+    a.mov(x86::r11,
+          x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_jit_addend));
+  };
   auto set_pc = [&](uint64_t pc_val) {
     a.mov(x86::r10, imm(pc_val));
     a.mov(x86::qword_ptr(x86::rbp, m_off.state_pc), x86::r10);
@@ -1520,53 +1550,30 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
 #ifdef JIT_VERIFY
       emit_helper();
 #else
-      // Inline fast path: aligned + data_page_cache[0][dpc_index(va)] hit +
-      // DRAM. Falls to the helper on misalign / cache miss / MMIO. Mirrors
-      // jit_read's data-cache path. RDX = va (preserved); R11 = slot byte
-      // offset = dpc_index(va)*stride; RAX/R10 scratch.
+      // Inline fast path: page cache hit in DRAM; anything else -> helper.
       Label slow = a.new_label();
       Label ldone = a.new_label();
-      a.test(x86::dl, imm(amask));
-      a.jnz(slow);
-      a.mov(x86::r11, x86::rdx);
-      a.shr(x86::r11, imm(13));
-      a.and_(x86::r11, imm(m_off.dpc_mask)); // r11 = dpc_index(va)
-      a.imul(x86::r11, x86::r11,
-             imm(m_off.dpc_stride)); // r11 = slot byte offset
-      a.mov(x86::r10, x86::rdx);
-      a.and_(x86::r10, imm(-0x2000)); // r10 = va & ~0x1FFF
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_virt_page),
-            x86::r10);
-      a.jne(slow);
-      a.mov(x86::rax,
-            x86::qword_ptr(
-                x86::rbp,
-                m_off.state_cm)); // rax = {cm, asn0} (adjacent in state)
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_cm), x86::rax);
-      a.jne(slow); // vs slot {cm, asn}
-      a.mov(x86::r10,
-            x86::qword_ptr(
-                x86::rbp, x86::r11, 0,
-                m_off.dpc_host_base)); // r10 = host page base (0 = MMIO/none)
-      a.test(x86::r10, x86::r10);
-      a.jz(slow); // MMIO/straddle: device read via helper
-      a.mov(x86::rax, x86::rdx);
-      a.and_(x86::rax, imm(0x1FFF)); // rax = page offset
+      emit_probe(slow, false, amask);
+      const x86::Gp ldst =
+          pin_id(ra) >= 0 ? x86::gpq((uint32_t)pin_id(ra)) : x86::rax;
       if (op == OP_LDQ || op == OP_LDQ_U)
-        a.mov(x86::rax,
-              x86::qword_ptr(x86::r10, x86::rax)); // LDQ/LDQ_U: full quad
+        a.mov(ldst, x86::qword_ptr(x86::r11, x86::rdx));
       else if (op == OP_LDL)
-        a.movsxd(x86::rax, x86::dword_ptr(x86::r10, x86::rax));
+        a.movsxd(ldst, x86::dword_ptr(x86::r11, x86::rdx));
       else if (op == OP_LDWU)
-        a.movzx(x86::eax,
-                x86::word_ptr(x86::r10, x86::rax)); // BWX: zero-extend
+        a.movzx(ldst.r32(), x86::word_ptr(x86::r11, x86::rdx)); // BWX: zext
       else
-        a.movzx(x86::eax, x86::byte_ptr(x86::r10, x86::rax)); // LDBU
-      mov_to_reg(ra, x86::rax);
-      a.jmp(ldone);
+        a.movzx(ldst.r32(), x86::byte_ptr(x86::r11, x86::rdx)); // LDBU
+      if (ldst.id() == x86::rax.id())
+        mov_to_reg(ra, x86::rax);
+      const int hot_rax = regalloc.rax_holds;
+      to_cold();
       a.bind(slow);
       emit_helper();
+      a.jmp(ldone);
+      to_hot();
       a.bind(ldone);
+      regalloc.rax_holds = hot_rax;
 #endif
       continue;
     }
@@ -1615,53 +1622,30 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
 #ifdef JIT_VERIFY
       emit_helper();
 #else
-      // Inline fast path: aligned + data_page_cache[1][dpc_index(va)] hit +
-      // DRAM. RDX = va (preserved for the helper); R11 = write-cache slot byte
-      // offset; RAX/R10/R9 scratch.
+      // Inline fast path: write-cache hit in DRAM; anything else -> helper.
       Label slow = a.new_label();
       Label sdone = a.new_label();
-      a.test(x86::dl, imm(amask));
-      a.jnz(slow);
-      a.mov(x86::r11, x86::rdx);
-      a.shr(x86::r11, imm(13));
-      a.and_(x86::r11, imm(m_off.dpc_mask)); // r11 = dpc_index(va)
-      a.imul(x86::r11, x86::r11,
-             imm(m_off.dpc_stride));             // r11 = slot byte offset
-      a.add(x86::r11, imm(m_off.dpc_write_row)); // -> write cache [1]
-      a.mov(x86::r10, x86::rdx);
-      a.and_(x86::r10, imm(-0x2000)); // r10 = va & ~0x1FFF
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_virt_page),
-            x86::r10);
-      a.jne(slow);
-      a.mov(x86::rax,
-            x86::qword_ptr(
-                x86::rbp,
-                m_off.state_cm)); // rax = {cm, asn0} (adjacent in state)
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_cm), x86::rax);
-      a.jne(slow); // vs slot {cm, asn}
-      a.mov(x86::r10,
-            x86::qword_ptr(
-                x86::rbp, x86::r11, 0,
-                m_off.dpc_host_base)); // r10 = host page base (0 = MMIO/none)
-      a.test(x86::r10, x86::r10);
-      a.jz(slow); // MMIO/straddle: device write via helper
-      a.mov(x86::rax, x86::rdx);
-      a.and_(x86::rax, imm(0x1FFF)); // rax = page offset
+      emit_probe(slow, true, amask);
+      x86::Gp val = x86::r9; // value (R31 == 0)
       if (ra == 31)
-        a.xor_(x86::r9d, x86::r9d); // value -> R9 (R31 == 0)
+        a.xor_(x86::r9d, x86::r9d);
+      else if (pin_id(ra) >= 0)
+        val = x86::gpq((uint32_t)pin_id(ra));
       else
-        mov_from_reg(x86::r9, ra);
+        a.mov(x86::r9, reg(ra));
       if (op == OP_STQ || op == OP_STQ_U)
-        a.mov(x86::qword_ptr(x86::r10, x86::rax), x86::r9); // full quad
+        a.mov(x86::qword_ptr(x86::r11, x86::rdx), val);
       else if (op == OP_STL)
-        a.mov(x86::dword_ptr(x86::r10, x86::rax), x86::r9d);
+        a.mov(x86::dword_ptr(x86::r11, x86::rdx), val.r32());
       else if (op == OP_STW)
-        a.mov(x86::word_ptr(x86::r10, x86::rax), x86::r9w);
+        a.mov(x86::word_ptr(x86::r11, x86::rdx), val.r16());
       else
-        a.mov(x86::byte_ptr(x86::r10, x86::rax), x86::r9b); // STB
-      a.jmp(sdone);
+        a.mov(x86::byte_ptr(x86::r11, x86::rdx), val.r8()); // STB
+      to_cold();
       a.bind(slow);
       emit_helper();
+      a.jmp(sdone);
+      to_hot();
       a.bind(sdone);
 #endif
       continue;
@@ -1734,43 +1718,19 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
       a.je(slow); // fpen==0 -> FEN trap
       a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0)); // exc_sum = 0
-      a.test(x86::dl, imm(7));
-      a.jnz(slow); // 8-byte aligned
-      a.mov(x86::r11, x86::rdx);
-      a.shr(x86::r11, imm(13));
-      a.and_(x86::r11, imm(m_off.dpc_mask));
-      a.imul(x86::r11, x86::r11, imm(m_off.dpc_stride));
-      if (!isload)
-        a.add(x86::r11, imm(m_off.dpc_write_row)); // store -> write cache [1]
-      a.mov(x86::r10, x86::rdx);
-      a.and_(x86::r10, imm(-0x2000));
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_virt_page),
-            x86::r10);
-      a.jne(slow);
-      a.mov(x86::rax,
-            x86::qword_ptr(
-                x86::rbp,
-                m_off.state_cm)); // rax = {cm, asn0} (adjacent in state)
-      a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, m_off.dpc_cm), x86::rax);
-      a.jne(slow); // vs slot {cm, asn}
-      a.mov(x86::r10,
-            x86::qword_ptr(
-                x86::rbp, x86::r11, 0,
-                m_off.dpc_host_base)); // r10 = host page base (0 = MMIO/none)
-      a.test(x86::r10, x86::r10);
-      a.jz(slow); // MMIO/straddle -> helper
-      a.mov(x86::rax, x86::rdx);
-      a.and_(x86::rax, imm(0x1FFF)); // rax = page offset
-      if (isload) {                  // LDT: f[fa] = MEM[phys]
-        a.mov(x86::rax, x86::qword_ptr(x86::r10, x86::rax));
+      emit_probe(slow, !isload, 7);
+      if (isload) { // LDT: f[fa] = MEM
+        a.mov(x86::rax, x86::qword_ptr(x86::r11, x86::rdx));
         a.mov(x86::qword_ptr(x86::rbp, m_off.f_base + fa * 8), x86::rax);
-      } else { // STT: MEM[phys] = f[fa]
+      } else { // STT: MEM = f[fa]
         a.mov(x86::r9, x86::qword_ptr(x86::rbp, m_off.f_base + fa * 8));
-        a.mov(x86::qword_ptr(x86::r10, x86::rax), x86::r9);
+        a.mov(x86::qword_ptr(x86::r11, x86::rdx), x86::r9);
       }
-      a.jmp(fdone);
+      to_cold();
       a.bind(slow);
       emit_helper();
+      a.jmp(fdone);
+      to_hot();
       a.bind(fdone);
 #endif
       continue;
@@ -3202,6 +3162,10 @@ void CJitEngine::compile_block(
   CodeHolder code;
   if (code.init(((JitRuntime *)m_rt)->environment()) != Error::kOk)
     return;
+  Section *cold_sec = nullptr;
+  if (code.new_section(Out(cold_sec), ".cold", SIZE_MAX, SectionFlags::kExecutable,
+                       1) != Error::kOk)
+    return;
 #ifdef JIT_DISASM
   // Dev: capture this block's disassembly, validate each emitted instruction,
   // and trap any emit failure (dumped + bailed near rt->add() below). Logging
@@ -3274,7 +3238,7 @@ void CJitEngine::compile_block(
       a.new_label(); // chained re-entry (after the prologue; preserves R14)
   a.bind(body);
   const size_t body_off =
-      code.code_size(); // byte offset of the chained entry from fn
+      a.offset(); // byte offset of the chained entry from fn
 #ifdef JIT_REGPROF
   a.mov(x86::rax,
         imm((uint64_t)&b->rp_hits)); // REGPROF: count every execution (cold
@@ -3314,139 +3278,204 @@ void CJitEngine::compile_block(
       read_wchk_helper,   itof_helper,     ftoi_helper,   fltl_helper,
       fp_read_helper,     fp_write_helper, fltv_helper};
 
-  for (uint32_t i = 0; i < plen; ++i)
+#ifndef JIT_VERIFY
+  // Integer branches end the block with exits whose targets are constants, so
+  // they are emitted here, not by emit_op.
+  const SafeOp last_op = classify(words[plen - 1], pal_block);
+  const bool static_branch =
+      terminator_branch && is_branch(last_op) && !is_fp_branch(last_op);
+  const uint32_t n_ops = static_branch ? plen - 1 : plen;
+#else
+  const uint32_t n_ops = plen;
+#endif
+  for (uint32_t i = 0; i < n_ops; ++i)
     emit_op(&a, gpa, &done, hs, pal_block, b, words[i], i, ra);
 
-    // Epilogue. Count this block's instructions, then chain into the next block
-    // (staying in native code) or return to the dispatcher.
-#ifndef JIT_VERIFY
-  // Gate the chain: stop if we've hit the budget ceiling or an interrupt/timer
-  // is pending
-  auto emit_gate = [&](Label &lbl) {
-    a.mov(x86::rax, x86::qword_ptr(x86::rsp, 40));
-    a.cmp(x86::rax, x86::qword_ptr(x86::rbp, m_off.jit_budget));
-    a.jge(lbl);
-    a.cmp(x86::byte_ptr(x86::rbp, m_off.check_int), imm(0));
-    a.jne(lbl);
-    a.cmp(x86::byte_ptr(x86::rbp, m_off.check_timers), imm(0));
-    a.jne(lbl);
+  // Epilogue. Count this block's instructions, then chain into the next block
+  // (staying in native code) or return to the dispatcher.
+#ifdef JIT_VERIFY
+  if (!terminator_branch && !terminator_jmp)
+    set_pc(b->tag + 4 * (uint64_t)plen);
+  a.add(x86::qword_ptr(x86::rsp, 40), imm(plen));
+  a.mov(x86::eax, x86::dword_ptr(x86::rsp, 40));
+#else
+  auto to_cold = [&]() { (void)a.section(cold_sec); };
+  auto to_hot = [&]() { (void)a.section(code.section_by_id(0)); };
+  Label leave = a.new_label(); // state.pc is set: return the total count
+  // Add this block to the chain's count and stop if the budget is used up or an
+  // interrupt/timer is pending. Uses RCX, so a value forwarded in RAX lives on.
+  auto emit_count_gate = [&](const Label &stop) {
+    a.mov(x86::ecx, x86::dword_ptr(x86::rsp, 40));
+    a.add(x86::ecx, imm(plen));
+    a.mov(x86::dword_ptr(x86::rsp, 40), x86::ecx);
+    a.cmp(x86::ecx, x86::dword_ptr(x86::rbp, m_off.jit_budget));
+    a.jge(stop);
+    if (m_off.check_timers == m_off.check_int + 1) {
+      a.cmp(x86::word_ptr(x86::rbp, m_off.check_int), imm(0));
+      a.jne(stop);
+    } else {
+      a.cmp(x86::byte_ptr(x86::rbp, m_off.check_int), imm(0));
+      a.jne(stop);
+      a.cmp(x86::byte_ptr(x86::rbp, m_off.check_timers), imm(0));
+      a.jne(stop);
+    }
   };
-  // Field offsets within a JitBlock, so the epilogue can validate a cached
-  // successor via [succ + off].
-  const uint32_t off_body = (uint32_t)((char *)&b->jit_body - (char *)b);
-  const uint32_t off_tag = (uint32_t)((char *)&b->tag - (char *)b);
-  const uint32_t off_vgen = (uint32_t)((char *)&b->vgen - (char *)b);
-  // Cached direct link: tail straight into our cached successor's body if it's
-  // still live
-  // -- compiled (jit_body != 0, cleared on flush/recompile) AND still maps this
-  // exit's PC (tag == R10) AND, for native targets, phys-validated under the
-  // current ITB generation (gen-stale -> dispatcher, which rechecks phys and
-  // re-stamps). Otherwise record a patch request (m_link_from = this block) and
-  // fall back. R10 = next PC; clobbers RAX/RCX/RDX.
-  auto emit_chain = [&](Label &lbl) {
+  // Exit to a target known now: jump to the linked successor, or (cold) ask
+  // the dispatcher to link this slot. The target runs in this block's PAL
+  // mode, so the dispatcher's SDE check for this block covers it.
+  auto emit_static_exit = [&](uint64_t target) {
+    if (target == b->tag) {
+      a.jmp(body);
+      return;
+    }
+    LinkSlot *ls = new_link(target);
     Label miss = a.new_label();
-    // PAL/SDE guard once -- depends on the target (R10) + SDE, not the slot: a
-    // PALmode target's shadow remap assumes SDE, so if R10 is PAL and !SDE no
-    // cached slot may chain in.
-    {
-      Label ok = a.new_label();
-      a.test(x86::r10, imm(1));
-      a.jz(ok);
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.sde), imm(0));
-      a.je(miss); // PALmode + !SDE: don't
-      a.bind(ok);
-    }
-    // Epoch sum once, reused by every slot: vgen = itb_gen + flush_gen at last
-    // validation; both counters are monotonic, so one sum compare catches a
-    // remap OR a flush since then.
-    const uint32_t fg_off =
-        (uint32_t)((char *)&m_flush_gen - (char *)&m_itb_gen);
-    a.mov(x86::rdx, imm((uint64_t)&m_itb_gen));
-    a.mov(x86::r11, x86::qword_ptr(x86::rdx));
-    a.add(x86::r11,
-          x86::qword_ptr(x86::rdx, fg_off)); // r11 = current epoch sum
-    // Poly-link: walk the cached direct successors; the first LIVE one mapping
-    // this exit (tag == R10) tails in. A 2-successor block keeps both cached,
-    // so an alternating successor stops thrashing the dispatcher.
-    for (int sl = 0; sl < kLinkSlots; ++sl) {
-      Label nxt = (sl + 1 < kLinkSlots) ? a.new_label() : miss;
-      a.mov(x86::rax, imm((uint64_t)&b->link[sl]));
-      a.mov(x86::rax, x86::qword_ptr(x86::rax)); // succ = b->link[sl]
-      a.test(x86::rax, x86::rax);
-      a.jz(nxt);
-      a.mov(x86::rcx,
-            x86::qword_ptr(x86::rax,
-                           off_body)); // succ->jit_body (cleared on flush)
-      a.test(x86::rcx, x86::rcx);
-      a.jz(nxt);
-      a.mov(x86::rdx, x86::qword_ptr(x86::rax, off_tag)); // succ->tag
-      a.cmp(x86::rdx, x86::r10);
-      a.jne(nxt); // not this exit's target
-      a.cmp(x86::qword_ptr(x86::rax, off_vgen), x86::r11);
-      a.jne(nxt);      // stale: revalidate via dispatcher
-      a.jmp(x86::rcx); // HIT: tail in (shared frame)
-      if (sl + 1 < kLinkSlots)
-        a.bind(nxt);
-    }
+    a.mov(x86::rcx, imm((uint64_t)ls));
+    a.mov(x86::rdx, x86::qword_ptr(x86::rbp, m_off.jit_epoch));
+    a.cmp(x86::qword_ptr(x86::rcx, offsetof(LinkSlot, epoch)), x86::rdx);
+    a.jne(miss);
+    a.jmp(x86::qword_ptr(x86::rcx, offsetof(LinkSlot, body)));
+    to_cold();
     a.bind(miss);
-    a.mov(x86::rax, imm((uint64_t)b));
-    a.mov(x86::qword_ptr(x86::rbp, m_off.link_from),
-          x86::rax); // request a successor-cache patch
-    // fall through to lbl (return to dispatcher)
+    set_pc(target);
+    a.mov(x86::qword_ptr(x86::rbp, m_off.link_from), x86::rcx);
+    a.jmp(leave);
+    to_hot();
   };
-#endif
-  if (terminator_jmp) {
-    // Computed jump (JMP / HW_RET): R10 holds the register target (already
-    // written to state.pc). Chain in-frame via jit_indirect -- the dispatcher's
-    // own block-cache lookup -- tailing into the target's compiled body when
-    // it's live + runnable here. Unlike the old single-slot link this keys on
-    // the ACTUAL target, so it handles all targets with no thrash on varying
-    // jumps.
-    a.add(x86::qword_ptr(x86::rsp, 40), imm(plen));
-#ifndef JIT_VERIFY
-    Label exit_chain = a.new_label();
-    emit_gate(exit_chain);  // budget/interrupt: bail to dispatcher
+
+  Label stop = a.new_label();
+  if (static_branch) {
+    const uint32_t ins = words[plen - 1];
+    const int r = (ins >> 21) & 0x1F;
+    const int64_t bdisp = (int64_t)((uint64_t)(ins & 0x1FFFFF) << 43) >> 43;
+    const uint64_t fall = b->tag + 4 * (uint64_t)plen;
+    const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
+    const int slot = (pal_block && ((r & 0xc) == 0x4)) ? r + 32 : r;
+    const bool uncond = last_op == OP_BR || last_op == OP_BSR;
+    if (uncond) {
+      if (r != 31) { // link = PC & ~3 (DO_BR)
+        a.mov(x86::r10, imm(fall & ~(uint64_t)3));
+        if (ra.host_of(r) >= 0)
+          a.mov(x86::gpq((uint32_t)ra.host_of(r)), x86::r10);
+        else
+          a.mov(x86::qword_ptr(x86::rbx, slot * 8), x86::r10);
+      }
+      emit_count_gate(stop);
+      emit_static_exit(tgt);
+      to_cold();
+      a.bind(stop);
+      set_pc(tgt);
+      a.jmp(leave);
+      to_hot();
+    } else {
+      const bool rax_live = r != 31 && ra.rax_holds == r;
+      auto jump_if_taken = [&](const Label &to) {
+        const bool lowbit = last_op == OP_BLBC || last_op == OP_BLBS;
+        if (r == 31)
+          a.xor_(x86::ecx, x86::ecx); // ZF=1, SF=OF=0: tests as zero
+        else if (rax_live || ra.host_of(r) >= 0) {
+          const x86::Gp v =
+              rax_live ? x86::rax : x86::gpq((uint32_t)ra.host_of(r));
+          if (lowbit)
+            a.test(v.r8(), imm(1));
+          else
+            a.test(v, v);
+        } else if (lowbit)
+          a.test(x86::byte_ptr(x86::rbx, slot * 8), imm(1));
+        else
+          a.cmp(x86::qword_ptr(x86::rbx, slot * 8), imm(0));
+        switch (last_op) {
+        case OP_BEQ:
+        case OP_BLBC:
+          a.jz(to);
+          break;
+        case OP_BNE:
+        case OP_BLBS:
+          a.jnz(to);
+          break;
+        case OP_BLT:
+          a.js(to);
+          break;
+        case OP_BGE:
+          a.jns(to);
+          break;
+        case OP_BLE:
+          a.jle(to);
+          break;
+        default: // OP_BGT
+          a.jg(to);
+          break;
+        }
+      };
+      Label taken = a.new_label();
+      emit_count_gate(stop);
+      jump_if_taken(taken);
+      emit_static_exit(fall);
+      a.bind(taken);
+      emit_static_exit(tgt);
+      to_cold();
+      a.bind(stop); // RAX is still live here: nothing above clobbers it
+      Label staken = a.new_label();
+      jump_if_taken(staken);
+      set_pc(fall);
+      a.jmp(leave);
+      a.bind(staken);
+      set_pc(tgt);
+      a.jmp(leave);
+      to_hot();
+    }
+  } else if (terminator_branch || terminator_jmp) {
+    // Target only known at run time (JMP/JSR/RET, HW_RET, CALL_PAL, FP
+    // branch, I_CTL write): R10 holds it, already in state.pc.
+    Label pal_target = a.new_label(), probe = a.new_label(),
+          slow = a.new_label();
+    emit_count_gate(stop);
+    a.test(x86::r10b, imm(1));
+    a.jnz(pal_target);
+    to_cold();
+    a.bind(pal_target); // PAL code is compiled for SDE's shadow registers
+    a.cmp(x86::byte_ptr(x86::rbp, m_off.sde), imm(0));
+    a.jne(probe);
+    a.jmp(leave);
+    to_hot();
+    a.bind(probe);
+    a.mov(x86::eax, x86::r10d);
+    a.and_(x86::eax, imm((int)((kJumpEntries - 1) << 2)));
+    a.shl(x86::eax, imm(3)); // * sizeof(JumpEntry) / 4
+    a.mov(x86::r11, imm((uint64_t)&m_jump_cache[0]));
+    a.add(x86::rax, x86::r11);
+    a.cmp(x86::qword_ptr(x86::rax, offsetof(JumpEntry, pc)), x86::r10);
+    a.jne(slow);
+    a.mov(x86::rcx, x86::qword_ptr(x86::rbp, m_off.jit_epoch));
+    a.cmp(x86::qword_ptr(x86::rax, offsetof(JumpEntry, epoch)), x86::rcx);
+    a.jne(slow);
+    a.jmp(x86::qword_ptr(x86::rax, offsetof(JumpEntry, body)));
+    to_cold();
+    a.bind(slow);
     a.mov(aq(0), x86::rbp); // cpu    (arg 0)
     a.mov(aq(1), x86::r10); // target (arg 1) == state.pc
     a.mov(x86::rax, imm((uint64_t)indirect_helper));
     a.call(x86::rax); // jit_indirect(cpu, target) -> body | 0
     a.test(x86::rax, x86::rax);
-    a.jz(exit_chain);
-    a.jmp(x86::rax); // HIT: tail into the target's body
-    a.bind(exit_chain);
-#endif
-  } else if (terminator_branch) {
-    a.add(
-        x86::qword_ptr(x86::rsp, 40),
-        imm(plen)); // R10 still holds the next PC (branch wrote state.pc + R10)
-#ifndef JIT_VERIFY
-    Label exit_chain = a.new_label();
-    Label not_self = a.new_label();
-    emit_gate(exit_chain);
-    // Self-loop fast path: a taken branch back to our own start (r10 == b->tag)
-    // jumps straight into the body, skipping the resolver call entirely.
-    a.mov(x86::rax, imm(b->tag)); // tag may exceed imm32
-    a.cmp(x86::r10, x86::rax);
-    a.jne(not_self);
-    a.jmp(body);
-    a.bind(not_self);
-    emit_chain(exit_chain);
-    a.bind(exit_chain);
-#endif
+    a.jz(leave);
+    a.jmp(x86::rax);
+    a.bind(stop);
+    a.jmp(leave);
+    to_hot();
   } else {
-    set_pc(b->tag +
-           4 * (uint64_t)plen); // straight-line fall-through to the next block
-    a.add(x86::qword_ptr(x86::rsp, 40), imm(plen));
-#ifndef JIT_VERIFY
-    Label exit_chain = a.new_label();
-    emit_gate(exit_chain);
-    emit_chain(exit_chain);
-    a.bind(exit_chain);
-#endif
+    const uint64_t next = b->tag + 4 * (uint64_t)plen;
+    emit_count_gate(stop);
+    emit_static_exit(next);
+    to_cold();
+    a.bind(stop);
+    set_pc(next);
+    a.jmp(leave);
+    to_hot();
   }
-  a.mov(x86::eax,
-        x86::dword_ptr(x86::rsp,
-                       40)); // total instructions completed across the chain
+  to_cold();
+  a.bind(leave);
+  a.mov(x86::eax, x86::dword_ptr(x86::rsp, 40));
+#endif
   a.bind(done);              // bail jumps here with EAX already set
   // Sync the pins back to regs[] -- rbx still = regs (restored last), and every
   // dispatcher exit (fall-through or mid-block bail) reaches here, so regs[] is
@@ -3499,6 +3528,20 @@ void CJitEngine::compile_block(
   b->prefix_len = plen;
   m_code_bytes += csz; // track for the reclaim threshold (see flush())
 #ifdef AXP_JIT_WHY
+  if (getenv("AXP_DUMP")) { // machine code of every block, for profiling
+    static thread_local FILE *df = nullptr;
+    if (!df) {
+      char nm[64];
+      snprintf(nm, sizeof(nm), "logs/dump.%d.bin", m_cpu_id);
+      df = fopen(nm, "wb");
+    }
+    const uint64_t h[4] = {b->tag, (uint64_t)(uintptr_t)fn, csz, plen};
+    if (df) {
+      fwrite(h, 8, 4, df);
+      fwrite(words, 4, plen, df);
+      fwrite((void *)fn, 1, csz, df);
+    }
+  }
   {
     printf("[JITMAP] %llx %llu %llx %u %u", (unsigned long long)(uintptr_t)fn,
            (unsigned long long)csz, (unsigned long long)b->tag, plen,
@@ -3544,6 +3587,10 @@ void CJitEngine::compile_trace(TraceFragment *t, JitBlock **blocks,
 
   CodeHolder code;
   if (code.init(((JitRuntime *)m_rt)->environment()) != Error::kOk)
+    return;
+  Section *cold_sec = nullptr;
+  if (code.new_section(Out(cold_sec), ".cold", SIZE_MAX, SectionFlags::kExecutable,
+                       1) != Error::kOk)
     return;
   x86::Assembler a(&code);
   CallConv cc;

@@ -167,6 +167,12 @@ void CAlphaCPU::init() {
         (uint32_t)((char *)&data_page_cache[0][0].host_base - (char *)this);
     o.dpc_cm = (uint32_t)((char *)&data_page_cache[0][0].cm - (char *)this);
     o.dpc_asn = (uint32_t)((char *)&data_page_cache[0][0].asn - (char *)this);
+    o.dpc_jit_tag =
+        (uint32_t)((char *)&data_page_cache[0][0].jit_tag - (char *)this);
+    o.dpc_jit_addend =
+        (uint32_t)((char *)&data_page_cache[0][0].jit_addend - (char *)this);
+    o.jit_epoch = (uint32_t)((char *)&m_jit_epoch - (char *)this);
+    static_assert(sizeof(SDataPageCache) == 64, "compiled code shifts by 6");
     o.dpc_stride = (uint32_t)sizeof(data_page_cache[0][0]);
     o.dpc_mask = (uint32_t)kDpcMask;
     o.dpc_write_row = (uint32_t)((char *)&data_page_cache[1][0] -
@@ -188,6 +194,7 @@ void CAlphaCPU::init() {
     o.pal_base = (uint32_t)((char *)&state.pal_base - (char *)this);
     o.sde = (uint32_t)((char *)&state.sde - (char *)this);
     m_jit->set_offsets(o);
+    m_jit->set_epoch_mirror(&m_jit_epoch);
   }
 #endif
 
@@ -519,8 +526,9 @@ static void why_dump() {
 #endif
 
 void CAlphaCPU::jit_run(int budget) {
-  if (m_jit)
-    m_jit->reclaim_if_pending(); // deferred code reclaim, here at a safe point
+  if (m_jit && m_jit->reclaim_if_pending())
+    m_link_from = nullptr; // it pointed into the freed code's link slots
+                           // deferred code reclaim, here at a safe point
                                  // (no compiled frame live)
   const auto now = std::chrono::steady_clock::now();
   cc_last_sync += std::chrono::nanoseconds(
@@ -1245,17 +1253,11 @@ void CAlphaCPU::jit_run(int budget) {
       // successor pointer so it jumps straight in instead of returning
       if (m_link_from) {
         m_jit->note_link_bail();
-        m_jit->note_link_edge((CJitEngine::JitBlock *)m_link_from, b->tag);
-        CJitEngine::JitBlock *lf = (CJitEngine::JitBlock *)m_link_from;
-        bool in = false; // poly-link: cache b in the source's successor slots
-        for (int i = 0; i < CJitEngine::kLinkSlots; ++i)
-          if (lf->link[i] == b)
-            in = true; // skip if already cached (it just went stale)
-        if (!in) {
-          for (int i = CJitEngine::kLinkSlots - 1; i > 0; --i)
-            lf->link[i] = lf->link[i - 1];
-          lf->link[0] = b;
-        } // else round-robin insert
+        CJitEngine::LinkSlot *ls = (CJitEngine::LinkSlot *)m_link_from;
+        if (ls->target == b->tag && b->jit_body) {
+          ls->body = b->jit_body;
+          ls->epoch = b->vgen; // stamped above: phys + bytes just validated
+        }
         m_link_from = nullptr;
       }
       m_jit_budget =
@@ -1450,6 +1452,7 @@ int CAlphaCPU::jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
     dpc.asn = cpu->state.asn0;
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
+    dpc.jit_sync();
   }
 
   // DRAM only: bail on MMIO so the interpreter does device reads (side effects
@@ -1794,6 +1797,7 @@ int CAlphaCPU::jit_read_locked(CAlphaCPU *cpu, u64 va, int size_bits,
     dpc.asn = cpu->state.asn0;
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
+    dpc.jit_sync();
   }
 
   if (phys >=
@@ -1998,6 +2002,7 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     dpc.asn = cpu->state.asn0;
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
+    dpc.jit_sync();
   }
 
   if (phys < cpu->dram_size)
@@ -2090,6 +2095,7 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     dpc.asn = cpu->state.asn0;
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
+    dpc.jit_sync();
   }
 
   u64 expected = 0;
@@ -2315,6 +2321,7 @@ void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
     if (!cpu->state.sde)
       return nullptr;
     cpu->m_jit->note_jmp_hit();
+    cpu->m_jit->jump_cache_fill(target, b->jit_body);
     return b->jit_body;
   }
   // Native target. FAST PATH: validated under the current epoch (lookup proved
@@ -2323,6 +2330,7 @@ void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
   const u64 gen = cpu->m_jit->vgen();
   if (b->vgen == gen) {
     cpu->m_jit->note_jmp_hit();
+    cpu->m_jit->jump_cache_fill(target, b->jit_body);
     return b->jit_body;
   }
   // SLOW PATH (only right after an ITB invalidate): the in-frame chain bypasses
@@ -2348,6 +2356,7 @@ void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
   }
   b->vgen = gen; // re-validated -> fast path henceforth
   cpu->m_jit->note_jmp_hit();
+  cpu->m_jit->jump_cache_fill(target, b->jit_body);
   return b->jit_body;
 }
 #endif

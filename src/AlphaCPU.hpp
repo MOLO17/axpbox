@@ -314,7 +314,7 @@ private:
   static constexpr int kDpcEntries = 1 << kDpcBits;
   static constexpr u64 kDpcMask = (u64)kDpcEntries - 1;
   static inline u64 dpc_index(u64 va) { return (va >> 13) & kDpcMask; }
-  struct SDataPageCache {
+  struct alignas(64) SDataPageCache { // 64 B: compiled code shifts, no multiply
     u64 virt_page; // va & ~0x1FFF
     u64 phys_base; // pa & ~0x1FFF
     u64 host_base; // dram_ptr + phys_base for DRAM pages, 0 for MMIO (JIT
@@ -323,6 +323,16 @@ private:
     int asn;       // data ASN (asn0) at fill time
     u32 gen;       // dpc_gen at fill time; a slot hits only while it matches
     bool valid;
+    // Compiled code's view of the slot. jit_tag is virt_page while host_base
+    // is usable and 1 otherwise (never equal to a page address), so a single
+    // compare covers valid + page + DRAM + alignment. jit_addend turns a
+    // guest VA into a host pointer: host = va + jit_addend.
+    u64 jit_tag;
+    u64 jit_addend;
+    inline void jit_sync() {
+      jit_addend = host_base - virt_page;
+      jit_tag = (valid && host_base) ? virt_page : 1;
+    }
   } data_page_cache[2][kDpcEntries]; // [rw][dpc_index(va)]; [0]=read, [1]=write
   u32 dpc_gen = 1; // bumped by flush_data_page_cache(): O(1) invalidate-all
 
@@ -342,6 +352,8 @@ private:
       data_page_cache[0][i].host_base =
           0; // valid==false => host_base==0, so the JIT can drop its valid load
       data_page_cache[1][i].host_base = 0;
+      data_page_cache[0][i].jit_tag = 1;
+      data_page_cache[1][i].jit_tag = 1;
     }
   }
 
@@ -362,6 +374,7 @@ private:
         if (d.valid && !((d.virt_page ^ vp) & match_mask)) {
           d.valid = false;
           d.host_base = 0;
+          d.jit_tag = 1;
         }
       }
     }
@@ -384,6 +397,8 @@ private:
   // JIT block-discovery engine (per-CPU), allocated in init().
   CJitEngine *m_jit = nullptr;
   s64 m_jit_budget = 0; // instruction ceiling for a compiled chain
+  u64 m_jit_epoch = 0; // copy of the engine's chain epoch, [cpu + offset] for
+                       // compiled code
   void *m_link_from =
       nullptr; // JitBlock* whose successor link the dispatcher should patch
   void jit_run(int budget);    // drives the ES40_JIT lane via the interpreter
