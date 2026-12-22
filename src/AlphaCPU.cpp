@@ -177,6 +177,8 @@ void CAlphaCPU::init() {
     static_assert(sizeof(SDataPageCache) == 64, "compiled code shifts by 6");
     o.dpc_stride = (uint32_t)sizeof(data_page_cache[0][0]);
     o.dpc_mask = (uint32_t)kDpcMask;
+    o.dpc_fold = kDpcFold;
+    o.dpc_user = (uint32_t)(sizeof(SDataPageCache) << kDpcBits);
     o.dpc_write_row = (uint32_t)((char *)&data_page_cache[1][0] -
                                  (char *)&data_page_cache[0][0]);
     o.state_cm = (uint32_t)((char *)&state.cm - (char *)this);
@@ -564,6 +566,49 @@ static u32 jit_compile_threshold() {
 }
 
 #ifdef AXP_JIT_WHY
+// Slow-path counters: [0] dispatches [1] link requests [2] jit_read calls
+// [3] ..page-cache miss [4] ..TB miss [5] ..unaligned [6] ..other bail
+// [7] jit_write calls [8] ..page-cache miss [9] ..TB miss [10] ..unaligned
+// [11] ..other [12] jit_indirect [13] hw_mtpr [14] hw_mfpr [15] phys read
+static u64 why_c[16], why8_op[64];
+#define WHYC(i) (void)++why_c[i]
+// Small top-N histograms, printed and cleared with [WHY].
+struct WhyTop {
+  const char *name;
+  u64 k[4096], n[4096];
+  void add(u64 key) {
+    u32 h = (u32)(key * 0x9E3779B97F4A7C15ULL >> 52);
+    for (int j = 0; j < 16; ++j, h = (h + 1) & 4095)
+      if (n[h] == 0 || k[h] == key) {
+        k[h] = key;
+        ++n[h];
+        return;
+      }
+  }
+  void dump() {
+    u64 t = 0, d = 0;
+    for (int i = 0; i < 4096; ++i)
+      t += n[i], d += n[i] != 0;
+    printf("[TOP] %s total=%llu keys=%llu", name, (unsigned long long)t,
+           (unsigned long long)d);
+    for (int r = 0; r < 14; ++r) {
+      int b = 0;
+      for (int i = 1; i < 4096; ++i)
+        if (n[i] > n[b])
+          b = i;
+      if (!n[b])
+        break;
+      printf(" %llx=%llu", (unsigned long long)k[b], (unsigned long long)n[b]);
+      n[b] = 0;
+    }
+    printf("\n");
+    memset(n, 0, sizeof(n));
+  }
+};
+static WhyTop wt_disp{"dispatch_pc"}, wt_ind{"indirect_null"},
+    wt_dpc{"dpc_miss_page"}, wt_idx{"dpc_miss_slot"}, wt_tb{"tb_miss_page"},
+    wt_mtpr{"mtpr_fn"}, wt_flush{"dpc_flush"};
+#define WHYT(t, x) t.add(x)
 // Diagnostic guest-PC histogram (weighted by instructions), dumped with the
 // [WHY] line every 2 s and reset.
 static u64 whyh_pc[1 << 16], whyh_n[1 << 16];
@@ -594,6 +639,9 @@ static void why_dump() {
   memset(whyh_n, 0, sizeof(whyh_n));
   memset(whyh_pc, 0, sizeof(whyh_pc));
 }
+#else
+#define WHYC(i) (void)0
+#define WHYT(t, x) (void)0
 #endif
 
 void CAlphaCPU::jit_run(int budget) {
@@ -1334,6 +1382,11 @@ void CAlphaCPU::jit_run(int budget) {
       // A predecessor block's epilogue cache-missed and asked to be linked
       // here. Now that we know this block is live and compiled, patch its
       // successor pointer so it jumps straight in instead of returning
+#ifdef AXP_JIT_WHY
+      why_c[0]++;
+      wt_disp.add(start_virt);
+      why_c[1] += m_link_from != nullptr;
+#endif
       if (m_link_from) {
         m_jit->note_link_bail();
         m_jit->link((CJitEngine::LinkSlot *)m_link_from, *b);
@@ -1434,6 +1487,8 @@ void CAlphaCPU::jit_run(int budget) {
       wn[why] += n;
       we[why]++;
       tot += n;
+      if (why == 8 && why_ins != 0xffffffff)
+        why8_op[why_ins >> 26]++;
       if (why == 3 && why_ins != 0xffffffff) {
         op_n[why_ins >> 26] += n;
         if ((why_ins >> 26) == 0x18)
@@ -1461,7 +1516,16 @@ void CAlphaCPU::jit_run(int budget) {
         for (int i = 0; i < 16; ++i)
           if (op_sub[i])
             printf(" %x=%llu", i, (unsigned long long)op_sub[i]);
+        printf("\n[WHYC]");
+        for (int i = 0; i < 16; ++i)
+          printf(" %d=%llu", i, (unsigned long long)why_c[i]);
+        printf(" |op8");
+        for (int i = 0; i < 64; ++i)
+          if (why8_op[i])
+            printf(" %02x=%llu", i, (unsigned long long)why8_op[i]);
         printf("\n");
+        for (WhyTop *t : {&wt_disp, &wt_ind, &wt_dpc, &wt_idx, &wt_tb, &wt_mtpr})
+          t->dump();
         why_dump();
       }
     }
@@ -1475,6 +1539,7 @@ void CAlphaCPU::jit_run(int budget) {
       // compile-on-first-sight behaviour).
       if (!nb->compiled && ++nb->cold_runs >= jit_compile_threshold()) {
         jit_mark_code(nb->phys, nb->n_instr); // before the bytes are read
+        m_jit->set_compile_mode(state.cm);
         m_jit->compile_block(
             nb, (const uint8_t *)dram_ptr, dram_size,
             (void *)&CAlphaCPU::jit_read, (void *)&CAlphaCPU::jit_write,
@@ -1493,18 +1558,36 @@ void CAlphaCPU::jit_run(int budget) {
   }
 }
 
+// Side-effect-free data translation for the helpers below, with the running
+// mode's access checks. False: not mapped here, let the interpreter do the
+// translation and deliver whatever fault it finds. Superpage (KSEG) addresses
+// never have a TB entry; virt2phys(FAKE) knows them.
+bool CAlphaCPU::jit_data_phys(u64 va, int rw, u64 *phys) {
+  const int i = FindTBEntry(va, rw);
+  if (i < 0)
+    return virt2phys(va, phys, rw | FAKE, nullptr, 0) == 0;
+  const auto &e = state.tb[TB_INDEX_DATA][i];
+  if (!e.access[rw][state.cm] || e.fault[rw])
+    return false;
+  *phys = e.phys | (va & e.keep_mask);
+  return true;
+}
+
 // JIT load helper (static). Reads size_bits from virtual address va into *out,
 // mirroring DATA_PHYS_NT's normal-read fast path. Returns 0 on success, or 1 on
 // a translation fault / unaligned access - the caller bails to the interpreter
 int CAlphaCPU::jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
+  WHYC(2);
   const u64 amask = (u64)(size_bits / 8) - 1;
-  if (va & amask)
+  if (va & amask) {
+    WHYC(5);
     return 1; // unaligned: let the interpreter handle it
+  }
 
   u64 phys;
   const u64 vp = va & ~U64(0x1FFF);
   SDataPageCache &dpc =
-      cpu->data_page_cache[0][dpc_index(va)]; // direct-mapped by virt page
+      cpu->data_page_cache[0][dpc_index(va, cpu->state.cm)]; // direct-mapped by virt page
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
       dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
@@ -1514,15 +1597,14 @@ int CAlphaCPU::jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
     // after we bail) corrupts state. Bail on a TB miss or any access fault and
     // let the interpreter do the side-effect translation ~  it fills this cache
     // so the next compiled run hits. Mirrors virt2phys's read path.
-    const int i = cpu->FindTBEntry(va, ACCESS_READ);
-    if (i < 0)
-      return 1; // TB miss
-    const auto &e = cpu->state.tb[TB_INDEX_DATA][i];
-    if (!e.access[0][cpu->state.cm])
-      return 1; // protection (ACV)
-    if (e.fault[0])
-      return 1; // fault-on-read (FOR)
-    phys = e.phys | (va & e.keep_mask);
+    WHYC(3);
+    WHYT(wt_dpc, vp | (u64)cpu->state.cm);
+    WHYT(wt_idx, dpc_index(va, cpu->state.cm));
+    if (!cpu->jit_data_phys(va, ACCESS_READ, &phys)) {
+      WHYC(4);
+      WHYT(wt_tb, vp | (u64)cpu->state.cm);
+      return 1;
+    }
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
     dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size)
@@ -1896,20 +1978,13 @@ int CAlphaCPU::jit_read_locked(CAlphaCPU *cpu, u64 va, int size_bits,
 
   u64 phys;
   const u64 vp = va & ~U64(0x1FFF);
-  SDataPageCache &dpc = cpu->data_page_cache[0][dpc_index(va)];
+  SDataPageCache &dpc = cpu->data_page_cache[0][dpc_index(va, cpu->state.cm)];
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
       dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
-    const int i = cpu->FindTBEntry(va, ACCESS_READ);
-    if (i < 0)
-      return 1; // TB miss
-    const auto &e = cpu->state.tb[TB_INDEX_DATA][i];
-    if (!e.access[0][cpu->state.cm])
-      return 1; // protection (ACV)
-    if (e.fault[0])
-      return 1; // fault-on-read (FOR)
-    phys = e.phys | (va & e.keep_mask);
+    if (!cpu->jit_data_phys(va, ACCESS_READ, &phys))
+      return 1;
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
     dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size)
@@ -2042,6 +2117,7 @@ int CAlphaCPU::jit_read_wchk(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
 // success, 1 on a bail.
 int CAlphaCPU::jit_read_phys(CAlphaCPU *cpu, u64 phys, int size_bits,
                              u64 *out) {
+  WHYC(15);
   // MMIO: bail before the replay so verify models production (which bails
   // here). A device read isn't size-truncated, so a replayed+re-truncated value
   // would falsely mismatch. dram_size is page-aligned and the align below only
@@ -2071,9 +2147,12 @@ int CAlphaCPU::jit_read_phys(CAlphaCPU *cpu, u64 phys, int size_bits,
 // mirroring jit_read's side-effect-free translation. Returns 0 on success, 1 on
 // fault/unaligned.
 int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
+  WHYC(7);
   const u64 amask = (u64)(size_bits / 8) - 1;
-  if (va & amask)
+  if (va & amask) {
+    WHYC(10);
     return 1; // unaligned: let the interpreter handle it
+  }
 
   // Verify: the interpreter pass already performed (and recorded) this store.
   // Compare rather than write -- stores change memory, not GPRs, so the
@@ -2096,7 +2175,7 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
   u64 phys;
   const u64 vp = va & ~U64(0x1FFF);
   SDataPageCache &dpc =
-      cpu->data_page_cache[1][dpc_index(va)]; // direct-mapped by virt page
+      cpu->data_page_cache[1][dpc_index(va, cpu->state.cm)]; // direct-mapped by virt page
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
       dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
@@ -2105,15 +2184,14 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     // or access fault so the interpreter does the side-effecting translation
     // (filling this cache, so the next compiled run hits). NOT virt2phys -- it
     // vectors faults as a side effect.
-    const int i = cpu->FindTBEntry(va, ACCESS_WRITE);
-    if (i < 0)
-      return 1; // TB miss
-    const auto &e = cpu->state.tb[TB_INDEX_DATA][i];
-    if (!e.access[1][cpu->state.cm])
-      return 1; // protection (ACV)
-    if (e.fault[1])
-      return 1; // fault-on-write (FOW)
-    phys = e.phys | (va & e.keep_mask);
+    WHYC(8);
+    WHYT(wt_dpc, vp | (u64)cpu->state.cm);
+    WHYT(wt_idx, dpc_index(va, cpu->state.cm));
+    if (!cpu->jit_data_phys(va, ACCESS_WRITE, &phys)) {
+      WHYC(9);
+      WHYT(wt_tb, vp | (u64)cpu->state.cm);
+      return 1;
+    }
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
     dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size &&
@@ -2194,20 +2272,13 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
   // side-effecting translation.
   u64 phys;
   const u64 vp = va & ~U64(0x1FFF);
-  SDataPageCache &dpc = cpu->data_page_cache[1][dpc_index(va)];
+  SDataPageCache &dpc = cpu->data_page_cache[1][dpc_index(va, cpu->state.cm)];
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
       dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
-    const int i = cpu->FindTBEntry(va, ACCESS_WRITE);
-    if (i < 0)
-      return U64(0x100); // TB miss
-    const auto &e = cpu->state.tb[TB_INDEX_DATA][i];
-    if (!e.access[1][cpu->state.cm])
-      return U64(0x100); // protection (ACV)
-    if (e.fault[1])
-      return U64(0x100); // fault-on-write (FOW)
-    phys = e.phys | (va & e.keep_mask);
+    if (!cpu->jit_data_phys(va, ACCESS_WRITE, &phys))
+      return U64(0x100);
     dpc.virt_page = vp;
     dpc.phys_base = phys & ~U64(0x1FFF);
     dpc.host_base = ((phys | U64(0x1FFF)) < cpu->dram_size &&
@@ -2249,6 +2320,7 @@ void CAlphaCPU::jit_opcdec(CAlphaCPU *cpu, u64 cpc) {
 
 /* HW_MFPR (PALmode): return the IPR selected by (ins>>8)&0xff. */
 u64 CAlphaCPU::jit_hw_mfpr(CAlphaCPU *cpu, u32 ins, u64 cur) {
+  WHYC(14);
   const auto &state = cpu->state;
   const u32 function = (ins >> 8) & 0xff;
 
@@ -2331,6 +2403,8 @@ u64 CAlphaCPU::jit_hw_mfpr(CAlphaCPU *cpu, u32 ins, u64 cur) {
  * excluded -- classify() never compiles it (it flushes the dpc + bumps the asn
  * epoch). */
 void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
+  WHYC(13);
+  WHYT(wt_mtpr, function);
   // 0x40-0x7f bitmask group: ASTER/ASTRR/PPCEN/FPEN field stores (+check_int
   // for the AST bits). The ASN write (bit 0, dpc flush + asn-epoch bump) is
   // never compiled -- classify() routes it to OP_NONE.
@@ -2441,10 +2515,13 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
 // the actual target lets any number of distinct targets chain without the old
 // single-slot link thrashing on varying jumps.
 void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
+  WHYC(12);
   cpu->m_jit->note_jmp_attempt();
   CJitEngine::JitBlock *b = cpu->m_jit->lookup(target, (u32)cpu->state.asn);
-  if (!b || !b->jit_body)
+  if (!b || !b->jit_body) {
+    WHYT(wt_ind, target);
     return nullptr;
+  }
   if (target & 1) {
     // PALmode target: the I-stream is physically addressed (not paged), so no
     // remap / no stale risk. A PALmode block's shadow-register remap assumes

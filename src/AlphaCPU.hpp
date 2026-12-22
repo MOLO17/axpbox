@@ -315,10 +315,18 @@ private:
   // Data page translation cache: direct-mapped by virtual page (kDpcEntries
   // slots/dir) so a multi-page access pattern doesn't thrash a single slot. The
   // inline load checks one slot.
-  static constexpr int kDpcBits = 8; // 256 slots/dir (8KB pages -> 2MB)
-  static constexpr int kDpcEntries = 1 << kDpcBits;
-  static constexpr u64 kDpcMask = (u64)kDpcEntries - 1;
-  static inline u64 dpc_index(u64 va) { return (va >> 13) & kDpcMask; }
+  // The index folds in higher address bits: shared memory, stack and heap of a
+  // process sit at large round distances from each other and would share slots.
+  // Kernel mode has its own half: the kernel reads and writes the pages user
+  // code works on, and one entry serves one mode only.
+  static constexpr int kDpcBits = 10; // per mode half
+  static constexpr int kDpcFold = 12;
+  static constexpr int kDpcEntries = 2 << kDpcBits;
+  static constexpr u64 kDpcMask = ((u64)1 << kDpcBits) - 1;
+  static inline u64 dpc_index(u64 va, int cm) {
+    return (((va ^ (va >> kDpcFold)) >> 13) & kDpcMask) |
+           (cm ? (u64)1 << kDpcBits : 0);
+  }
   struct alignas(64) SDataPageCache { // 64 B: compiled code shifts, no multiply
     u64 virt_page; // va & ~0x1FFF
     u64 phys_base; // pa & ~0x1FFF
@@ -338,11 +346,13 @@ private:
     static inline u64 jit_ctx(int cm, int asn) { // bits 3..12
       return ((u64)(cm & 3) << 3) | ((u64)(asn & 0xff) << 5);
     }
-    static inline u64 jit_tag_none(u64 slot) { return (slot ^ 1) << 13; }
+    static inline u64 jit_tag_none(u64 slot) { // page of the neighbour slot
+      return ((slot & kDpcMask) ^ 1) << 13;
+    }
     inline void jit_sync() {
       jit_addend = host_base - virt_page;
       jit_tag = (valid && host_base) ? (virt_page | jit_ctx(cm, asn))
-                                     : jit_tag_none(dpc_index(virt_page));
+                                     : jit_tag_none(dpc_index(virt_page, cm));
     }
   } data_page_cache[2][kDpcEntries]; // [rw][dpc_index(va)]; [0]=read, [1]=write
   u32 dpc_gen = 1; // bumped by flush_data_page_cache(): O(1) invalidate-all
@@ -373,19 +383,20 @@ private:
   inline void invalidate_data_page_cache_range(u64 base, u64 match_mask) {
     const u64 span = (~match_mask) & U64(0x0000FFFFFFFFFFFF);
     const u64 pages = (span >> 13) + 1;
-    if (pages >= (u64)kDpcEntries) {
+    if (pages > kDpcMask) {
       flush_data_page_cache();
       return;
     }
     base &= match_mask;
     for (u64 pg = 0; pg < pages; pg++) {
       const u64 vp = (base + (pg << 13)) & ~U64(0x1FFF);
-      for (int rw = 0; rw < 2; rw++) {
-        SDataPageCache &d = data_page_cache[rw][dpc_index(vp)];
+      for (int k = 0; k < 4; k++) { // read/write row, kernel/user half
+        const u64 slot = dpc_index(vp, k & 2);
+        SDataPageCache &d = data_page_cache[k & 1][slot];
         if (d.valid && !((d.virt_page ^ vp) & match_mask)) {
           d.valid = false;
           d.host_base = 0;
-          d.jit_tag = SDataPageCache::jit_tag_none(dpc_index(vp));
+          d.jit_tag = SDataPageCache::jit_tag_none(slot);
         }
       }
     }
@@ -432,6 +443,7 @@ private:
   // Compiled-block memory helpers: load size_bits from va into *out / store
   // value to va. Return 0 on success, 1 on fault/unaligned (caller bails to the
   // interpreter).
+  bool jit_data_phys(u64 va, int rw, u64 *phys);
   static int jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out);
   static int jit_read_phys(CAlphaCPU *cpu, u64 phys, int size_bits,
                            u64 *out); // HW_LD physical: no translation

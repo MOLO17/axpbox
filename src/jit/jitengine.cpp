@@ -44,6 +44,12 @@ public:
 enum SafeOp {
   OP_NONE,
   OP_ADDQ,
+  OP_ADDL_V,
+  OP_SUBL_V,
+  OP_ADDQ_V,
+  OP_SUBQ_V,
+  OP_MULL_V,
+  OP_MULQ_V, // trapping on overflow: the interpreter delivers the trap
   OP_SUBQ,
   OP_ADDL,
   OP_SUBL,
@@ -263,8 +269,14 @@ SafeOp classify(uint32_t ins, bool pal_block) {
       return OP_CMPULT;
     case 0x3d:
       return OP_CMPULE;
-      // ADDL/V (0x40), SUBL/V (0x49), ADDQ/V (0x60), SUBQ/V (0x69):
-      // overflow-trapping -> interpret
+    case 0x40:
+      return OP_ADDL_V;
+    case 0x49:
+      return OP_SUBL_V;
+    case 0x60:
+      return OP_ADDQ_V;
+    case 0x69:
+      return OP_SUBQ_V;
     }
     break;
   case 0x11: // INTL
@@ -340,8 +352,11 @@ SafeOp classify(uint32_t ins, bool pal_block) {
       return OP_ZAP; // ZAP / ZAPNOT
     }
     break;
-  case 0x13: // INTM (integer multiply). MULL/V (0x40) + MULQ/V (0x60)
-             // overflow-trap -> interpret.
+  case 0x13: // INTM (integer multiply)
+    if (func == 0x40)
+      return OP_MULL_V;
+    if (func == 0x60)
+      return OP_MULQ_V;
     if (func == 0x20)
       return OP_MULQ;
     if (func == 0x00)
@@ -1386,8 +1401,11 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
   // the access is [r11 + rdx]. Clobbers R10. One compare covers page, mode,
   // ASN, alignment, DRAM-backed and still valid.
   auto emit_probe = [&](const Label &slow, bool write, int amask) {
-    const uint32_t row = write ? m_off.dpc_write_row : 0;
+    const uint32_t row = (write ? m_off.dpc_write_row : 0) +
+                         (m_compile_cm ? m_off.dpc_user : 0);
     a.mov(x86::r11, x86::rdx);
+    a.shr(x86::r11, imm(m_off.dpc_fold));
+    a.xor_(x86::r11, x86::rdx);
     a.shr(x86::r11, imm(13 - 6));
     a.and_(x86::r11d, imm((int)(m_off.dpc_mask << 6)));
     a.mov(x86::r10, x86::rdx);
@@ -1867,6 +1885,24 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         if (disp)
           a.add(x86::rdx, imm(disp));
       }
+#ifndef JIT_VERIFY
+      const bool inline_phys = op == OP_HW_LDL || op == OP_HW_LDQ;
+#else
+      const bool inline_phys = false;
+#endif
+      Label pslow = a.new_label(), pdone = a.new_label();
+      if (inline_phys) { // RAM: read it here; device space: the helper bails
+        a.cmp(x86::rdx, x86::qword_ptr(x86::rbp, m_off.dram_size));
+        a.jae(pslow);
+        a.and_(x86::rdx, imm(-(size_bits / 8)));
+        a.mov(x86::r11, x86::qword_ptr(x86::rbp, m_off.dram_ptr));
+        if (op == OP_HW_LDL)
+          a.movsxd(x86::rax, x86::dword_ptr(x86::r11, x86::rdx));
+        else
+          a.mov(x86::rax, x86::qword_ptr(x86::r11, x86::rdx));
+        to_cold();
+        a.bind(pslow);
+      }
       // func 5 -> jit_read_vpte (kernel-checked virtual read); else
       // jit_read_phys
       emit_call(op == OP_HW_LDQ_VPTE   ? read_vpte_helper
@@ -1894,6 +1930,11 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       else
         a.mov(x86::rax,
               x86::qword_ptr(x86::rsp, 32)); // HW_LDQ / VPTE: full quad
+      if (inline_phys) {
+        a.jmp(pdone);
+        to_hot();
+      }
+      a.bind(pdone);
       mov_to_reg(ra, x86::rax);
       continue;
     }
@@ -2952,6 +2993,36 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       continue;
     }
 
+    // Overflow-trapping arithmetic: on overflow leave before the result is
+    // written; the interpreter redoes the instruction and takes the trap.
+    if (op >= OP_ADDL_V && op <= OP_MULQ_V) {
+      const bool quad = op == OP_ADDQ_V || op == OP_SUBQ_V || op == OP_MULQ_V;
+      const x86::Gp d = quad ? x86::rax : x86::eax;
+      const x86::Gp v = quad ? x86::rcx : x86::ecx;
+      op1_rax();
+      op2_rcx();
+      if (op == OP_ADDL_V || op == OP_ADDQ_V)
+        a.add(d, v);
+      else if (op == OP_SUBL_V || op == OP_SUBQ_V)
+        a.sub(d, v);
+      else
+        a.imul(d, v);
+      Label ovf = a.new_label();
+      a.jo(ovf);
+      to_cold();
+      a.bind(ovf);
+      set_pc(b->tag + 4 * (uint64_t)i);
+      a.mov(x86::eax, imm(i));
+      a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
+      a.jmp(done);
+      to_hot();
+      if (!quad)
+        a.movsxd(x86::rax, x86::eax);
+      if (rc != 31)
+        mov_to_reg(rc, x86::rax);
+      continue;
+    }
+
     switch (op) {
     case OP_ADDQ:
       emit_alu2(x86::Inst::kIdAdd);
@@ -3624,8 +3695,9 @@ void CJitEngine::compile_block(
     // Try the likelier epoch first: kernel code stays in the kernel, PAL code
     // returns to a process, user code can only reach page-mapped code.
     const bool kernel = !pal_block && is_kseg_va(b->tag);
-    const uint32_t first = m_off.jit_epoch + (kernel ? 8 : 0);
-    const bool two = pal_block || (b->tag >> 63);
+    const bool to_pal = last_op == OP_CALL_PAL; // PAL code is never paged
+    const uint32_t first = m_off.jit_epoch + (kernel || to_pal ? 8 : 0);
+    const bool two = !to_pal && (pal_block || (b->tag >> 63));
     a.mov(x86::rcx, x86::qword_ptr(x86::rax, offsetof(JumpEntry, epoch)));
     a.cmp(x86::rcx, x86::qword_ptr(x86::rbp, first));
     a.jne(two ? other : slow);

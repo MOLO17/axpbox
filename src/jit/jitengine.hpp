@@ -264,6 +264,8 @@ public:
         dpc_asn; // offsets of READ slot [0][0]
     uint32_t dpc_stride,
         dpc_mask; // direct-mapped page cache: per-slot byte stride, index mask
+    uint32_t dpc_fold, // address bits folded into the index (see dpc_index)
+        dpc_user;      // byte offset of the user-mode half of a row
     uint32_t dpc_jit_tag, dpc_jit_addend, jit_epoch, jit_ctx,
         state_current_pc;
     uint32_t dpc_write_row; // byte distance from read cache [0] to write cache
@@ -280,6 +282,10 @@ public:
         sde; // CALL_PAL: exc_addr save, PAL entry base, PALshadow enable
   };
   void set_offsets(const JitOffsets &o) { m_off = o; }
+  // Mode the block about to be compiled was just interpreted in. Only a guess
+  // of which half of the page cache it will find its entries in: the tag
+  // compare includes the mode, so a wrong guess costs time, nothing else.
+  void set_compile_mode(int cm) { m_compile_cm = cm; }
 
   // Per-op helper function pointers
   struct HelperSet {
@@ -578,6 +584,7 @@ private:
       false; // flush() hit kReclaimBytes; reclaim at the next dispatch boundary
   void *m_rt;            // asmjit::JitRuntime*
   JitOffsets m_off = {}; // field offsets for the inline load fast path
+  int m_compile_cm = 0;
 #ifdef JIT_DISASM
   FILE *m_disasm_fp =
       nullptr; // per-CPU disassembly trace file (jit_disasm_cpuN.txt)
