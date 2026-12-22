@@ -823,6 +823,13 @@ static inline uint64_t src_hash(const uint8_t *p, uint32_t n_instr) {
   return h;
 }
 
+bool CJitEngine::bytes_unchanged(const JitBlock &b, uint64_t phys_pc,
+                                 const uint8_t *dram) const {
+  if (b.flush_gen == m_flush_gen && b.proc_gen == m_proc_gen)
+    return true;
+  return b.src_sum == src_hash(dram + phys_pc, b.hash_len);
+}
+
 CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
                                          uint32_t asn, bool asm_global,
                                          uint32_t n_instr,
@@ -845,11 +852,17 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   // bytes the prefix was compiled from still hash the same, reuse it instead of
   // recompiling. Hash over hash_len, NOT the caller's n_instr --
   // interrupt-truncated cold passes make n vary for the same block.
-  if (b.code && b.tag == virt_pc && (b.asm_global || b.asn == asn) &&
-      b.phys == phys_pc && b.src_sum == src_hash(dram + phys_pc, b.hash_len)) {
+  // Cross-process sharing: the compiled code depends only on the virtual PC
+  // and the source bytes (memory accesses translate with the live ASN at run
+  // time), so another process running the same text at the same address (a
+  // shared binary or library) reuses it once tag + phys + bytes match.
+  if (b.code && b.tag == virt_pc && b.phys == phys_pc &&
+      bytes_unchanged(b, phys_pc, dram)) {
     b.valid = true;
     b.flush_gen = m_flush_gen;
-  b.proc_gen = m_proc_gen;
+    b.proc_gen = m_proc_gen;
+    if (!b.asm_global)
+      b.asn = asn;
     b.n_instr = n_instr;
     b.jit_body = (void *)((uint8_t *)(void *)b.code +
                           b.body_off); // restore chained re-entry
@@ -920,12 +933,16 @@ CJitEngine::JitBlock *CJitEngine::revalidate_flushed(uint64_t virt_pc,
   // requiring it forced every flush_non_global'd block through an interpret
   // pass. tag/asn/phys/hash still guard collisions, cross-process aliasing,
   // page remaps, and self-modifying code.
-  if (!(b.code && b.tag == virt_pc && (b.asm_global || b.asn == asn)))
+  // No ASN match required: tag + phys + unchanged bytes prove the code is the
+  // same (cross-process sharing, see record()).
+  if (!(b.code && b.tag == virt_pc && b.phys == phys_pc))
     return nullptr;
-  if (b.phys != phys_pc || b.src_sum != src_hash(dram + phys_pc, b.hash_len))
+  if (!bytes_unchanged(b, phys_pc, dram))
     return nullptr;
-  b.valid = true; // flush_non_global() may have cleared it; the hash just
-                  // re-validated the bytes
+  if (!b.asm_global)
+    b.asn = asn; // adopt the block for this process
+  b.valid = true; // flush_non_global() may have cleared it; the bytes were
+                  // just re-validated
   b.flush_gen = m_flush_gen;
   b.proc_gen = m_proc_gen;
   b.vgen = m_itb_gen + m_flush_gen; // phys + code bytes just validated

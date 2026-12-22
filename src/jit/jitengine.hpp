@@ -292,6 +292,11 @@ public:
 
   // Lazy-flush survivor: hash-revalidate the slot in place (no interpreted
   // pass, no re-record).
+  // Source bytes at phys still what b was compiled from? With no icache flush
+  // of either kind since b was last validated they cannot have changed (the
+  // record() fast path relies on the same rule); otherwise re-hash.
+  bool bytes_unchanged(const JitBlock &b, uint64_t phys_pc,
+                       const uint8_t *dram) const;
   JitBlock *revalidate_flushed(uint64_t virt_pc, uint32_t asn, uint64_t phys_pc,
                                const uint8_t *dram);
 
