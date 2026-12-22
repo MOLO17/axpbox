@@ -23,7 +23,7 @@ licences to use them.
 | JIT: raise the interrupt poll flag only when something is deliverable | Compiled code stops for interrupts only when there is one to take. |
 | JIT: inline T-float arithmetic with chopped rounding | More floating-point work runs as compiled code. |
 | JIT: close code-page marking race, keep fingerprints inside the page, verify stale code | Correctness fixes for guest code that is rewritten while two CPUs run. |
-| JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. This is most of the gain on short SQL statements. |
+| JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. Short SQL statements gain the most from it. |
 
 ## Build
 
