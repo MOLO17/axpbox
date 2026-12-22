@@ -514,7 +514,7 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
       u64 _dpc_vp = _dpc_va & ~U64(0x1FFF);                                    \
       SDataPageCache &_dpc = data_page_cache[_dpc_rw][dpc_index(_dpc_va)];     \
       if (_dpc.valid && _dpc.virt_page == _dpc_vp && _dpc.cm == state.cm &&    \
-          _dpc.asn == state.asn0) {                                            \
+          _dpc.asn == state.asn0 && _dpc.gen == dpc_gen) {                     \
         phys_address = _dpc.phys_base | (_dpc_va & U64(0x1FFF));               \
       } else {                                                                 \
         if (virt2phys(_dpc_va, &phys_address, flags, NULL, ins))               \
@@ -526,6 +526,7 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
                              : 0;                                              \
         _dpc.cm = state.cm;                                                    \
         _dpc.asn = state.asn0;                                                 \
+        _dpc.gen = dpc_gen;                                                    \
         _dpc.valid = true;                                                     \
       }                                                                        \
     } else {                                                                   \

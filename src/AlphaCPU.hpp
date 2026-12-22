@@ -54,7 +54,10 @@ class CJitEngine; // JIT block-cache engine (ES40_JIT builds)
 /// Byte numer of an address in an ICache entry.
 #define ICACHE_BYTE_MASK (u64)(ICACHE_INDEX_MASK << 2)
 /// Number of entries in each Translation Buffer
-#define TB_ENTRIES 16 // real EV68 has 128
+#ifndef AXP_TB_ENTRIES
+#define AXP_TB_ENTRIES 128 // EV68: 128-entry DTB and ITB
+#endif
+#define TB_ENTRIES AXP_TB_ENTRIES
 
 /**
  * \brief Emulated CPU.
@@ -78,6 +81,7 @@ public:
   void irq_h(int number, bool assert, int delay);
   int get_cpuid();
   void flush_icache();
+  bool icache_line_hit(int i, u64 address) const;
 
   virtual void run(); // Poco Thread entry point
   void execute();
@@ -306,7 +310,7 @@ private:
   // Data page translation cache: direct-mapped by virtual page (kDpcEntries
   // slots/dir) so a multi-page access pattern doesn't thrash a single slot. The
   // inline load checks one slot.
-  static constexpr int kDpcBits = 6; // 64 slots/dir (8KB pages -> 512KB)
+  static constexpr int kDpcBits = 8; // 256 slots/dir (8KB pages -> 2MB)
   static constexpr int kDpcEntries = 1 << kDpcBits;
   static constexpr u64 kDpcMask = (u64)kDpcEntries - 1;
   static inline u64 dpc_index(u64 va) { return (va >> 13) & kDpcMask; }
@@ -317,17 +321,58 @@ private:
                    // inline fast path)
     int cm;        // current mode (CM) at fill time
     int asn;       // data ASN (asn0) at fill time
+    u32 gen;       // dpc_gen at fill time; a slot hits only while it matches
     bool valid;
   } data_page_cache[2][kDpcEntries]; // [rw][dpc_index(va)]; [0]=read, [1]=write
+  u32 dpc_gen = 1; // bumped by flush_data_page_cache(): O(1) invalidate-all
 
   inline void flush_data_page_cache() {
+#ifndef ES40_JIT
+    // Interpreter: generation bump instead of touching every slot. Slots hit
+    // only when their gen matches, so this invalidates them all in O(1).
+    if (++dpc_gen != 0)
+      return;
+    dpc_gen = 1;
+#endif
     for (int i = 0; i < kDpcEntries; i++) {
       data_page_cache[0][i].valid = false;
       data_page_cache[1][i].valid = false;
+      data_page_cache[0][i].gen = 0;
+      data_page_cache[1][i].gen = 0;
       data_page_cache[0][i].host_base =
           0; // valid==false => host_base==0, so the JIT can drop its valid load
       data_page_cache[1][i].host_base = 0;
     }
+  }
+
+  // Drop cached translations for the virtual range [base, base+~match_mask]
+  // (one TB entry's reach). Ranges wider than the cache flush everything.
+  inline void invalidate_data_page_cache_range(u64 base, u64 match_mask) {
+    const u64 span = (~match_mask) & U64(0x0000FFFFFFFFFFFF);
+    const u64 pages = (span >> 13) + 1;
+    if (pages >= (u64)kDpcEntries) {
+      flush_data_page_cache();
+      return;
+    }
+    base &= match_mask;
+    for (u64 pg = 0; pg < pages; pg++) {
+      const u64 vp = (base + (pg << 13)) & ~U64(0x1FFF);
+      for (int rw = 0; rw < 2; rw++) {
+        SDataPageCache &d = data_page_cache[rw][dpc_index(vp)];
+        if (d.valid && !((d.virt_page ^ vp) & match_mask)) {
+          d.valid = false;
+          d.host_base = 0;
+        }
+      }
+    }
+  }
+
+  // FindTBEntry hint: per-TB direct-mapped VA-page -> entry index. Verified on
+  // use, so a stale hint only costs the fallback scan.
+  static constexpr int kTbHintEntries = 256;
+  int tb_hint[2][kTbHintEntries] = {};
+  static inline int tb_hint_index(u64 va) {
+    return (int)((va >> 13) & (kTbHintEntries - 1));
   }
 
   // ASN switch: bump the chain epoch so compiled chain edges revalidate through
@@ -506,7 +551,11 @@ private:
       u64 p_address;              /**< Physical address of first instruction */
       bool asm_bit;               /**< Address Space Match bit */
       bool valid;                 /**< Valid cache entry */
+      u32 gen_all;  /**< icache_gen_all at fill (flush_icache) */
+      u32 gen_proc; /**< icache_gen_proc at fill (flush_icache_asm) */
     } icache[ICACHE_ENTRIES];     /**< Instruction cache entries [HRM p 2-11] */
+    u32 icache_gen_all;  /**< bumped by flush_icache(): O(1) invalidate */
+    u32 icache_gen_proc; /**< bumped by both flushes; ASM lines ignore it */
     int next_icache;              /**< Number of next cache entry to use */
     int last_found_icache;        /**< Number of last cache entry found */
 
@@ -557,16 +606,36 @@ private:
 /** Translate raw register (0..31) number to a number that takes PALshadow
     registers into consideration (0..63). Considers the program counter
     (to determine if we're in PALmode), and the SDE (Shadow Enable) bit. */
-#define RREG(a)                                                                \
-  (((a)&0x1f) + (((state.pc & 1) && (((a)&0xc) == 0x4) && state.sde) ? 32 : 0))
+// PALshadow registers (r8-r11, r24-r27 -> r32+) are selected in PALmode when
+// I_CTL[SDE] is set. RREG_SH is that 0/1 condition; execute() latches it once
+// per instruction (as hardware reads its operands at issue) and redefines
+// RREG_SH to the local copy.
+#define RREG_SH_LIVE ((unsigned)(state.pc & 1) & (unsigned)(state.sde ? 1 : 0))
+#define RREG_SH RREG_SH_LIVE
+#define RREG(a) (((a)&0x1f) + (((((a)&0xc) == 0x4) & RREG_SH) << 5))
 
 /**
  * Empty the instruction cache.
  **/
+/**
+ * Icache line i holds a valid, current translation of address (ASN/ASM and
+ * flush generations checked).
+ **/
+inline bool CAlphaCPU::icache_line_hit(int i, u64 address) const {
+  const auto &l = state.icache[i];
+  return l.valid && l.gen_all == state.icache_gen_all &&
+         (l.asm_bit || (l.asn == state.asn && l.gen_proc == state.icache_gen_proc)) &&
+         l.address == (address & ICACHE_MATCH_MASK);
+}
+
 inline void CAlphaCPU::flush_icache() {
   if (icache_enabled) {
-    for (int i = 0; i < ICACHE_ENTRIES; i++) {
-      state.icache[i].valid = false;
+    // O(1): lines hit only while their generation matches.
+    state.icache_gen_proc++;
+    if (++state.icache_gen_all == 0) {
+      for (int i = 0; i < ICACHE_ENTRIES; i++)
+        state.icache[i].valid = false;
+      state.icache_gen_all = 1;
     }
     state.next_icache = 0; // old version, may be relied on elsewhere
     state.last_found_icache = 0;
@@ -582,10 +651,13 @@ inline void CAlphaCPU::flush_icache() {
  **/
 inline void CAlphaCPU::flush_icache_asm() {
   if (icache_enabled) {
-    int i;
-    for (i = 0; i < ICACHE_ENTRIES; i++)
-      if (!state.icache[i].asm_bit)
-        state.icache[i].valid = false;
+    // O(1): non-ASM lines must also match icache_gen_proc to hit.
+    if (++state.icache_gen_proc == 0) {
+      for (int i = 0; i < ICACHE_ENTRIES; i++)
+        if (!state.icache[i].asm_bit)
+          state.icache[i].valid = false;
+      state.icache_gen_proc = 1;
+    }
   }
   break_seq_icache();
 #ifdef ES40_JIT
@@ -669,9 +741,7 @@ inline int CAlphaCPU::get_icache(u64 address, u32 *data) {
 
   if (icache_enabled) {
     // ---- Fast hit probe
-    if (state.icache[i].valid &&
-        (state.icache[i].asn == state.asn || state.icache[i].asm_bit) &&
-        state.icache[i].address == (address & ICACHE_MATCH_MASK)) {
+    if (icache_line_hit(i, address)) {
 
       *data =
           endian_32(state.icache[i].data[(address >> 2) & ICACHE_INDEX_MASK]);
@@ -705,6 +775,8 @@ inline int CAlphaCPU::get_icache(u64 address, u32 *data) {
       // DRAM-backed: fill the direct-mapped icache line.
       memcpy(state.icache[i].data, mem, ICACHE_LINE_SIZE * 4);
       state.icache[i].valid = true;
+      state.icache[i].gen_all = state.icache_gen_all;
+      state.icache[i].gen_proc = state.icache_gen_proc;
       state.icache[i].asn = state.asn;
       state.icache[i].asm_bit = asm_bit;
       state.icache[i].address = address & ICACHE_MATCH_MASK;

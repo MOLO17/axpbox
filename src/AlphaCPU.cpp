@@ -227,6 +227,7 @@ void CAlphaCPU::init() {
   dram_ptr = cSystem->PtrToMem(0);
   dram_size = U64(1) << cSystem->get_memory_bits();
 
+  memset(data_page_cache, 0, sizeof(data_page_cache));
   flush_data_page_cache();
 
   seq_line_ptr = nullptr;
@@ -283,6 +284,7 @@ void CAlphaCPU::ResetForSystemReset() {
   dram_ptr = cSystem->PtrToMem(0);
   dram_size = U64(1) << cSystem->get_memory_bits();
 
+  memset(data_page_cache, 0, sizeof(data_page_cache));
   flush_data_page_cache();
 
   seq_line_ptr = nullptr;
@@ -514,9 +516,7 @@ void CAlphaCPU::jit_run(int budget) {
       // side effects. Covers warm code.
       const int ici =
           (int)(((start_virt & ~U64(3)) >> 11) & (ICACHE_ENTRIES - 1));
-      if (icache_enabled && state.icache[ici].valid &&
-          (state.icache[ici].asn == state.asn || state.icache[ici].asm_bit) &&
-          state.icache[ici].address == (start_virt & ICACHE_MATCH_MASK)) {
+      if (icache_enabled && icache_line_hit(ici, start_virt)) {
         start_phys =
             state.icache[ici].p_address + (start_virt & ICACHE_BYTE_MASK);
         start_asm = state.icache[ici].asm_bit;
@@ -535,9 +535,7 @@ void CAlphaCPU::jit_run(int budget) {
       v &= ~U64(3); // strip the PALmode tag bit / align -- the physical is
                     // page-determined
       const int li = (int)((v >> 11) & (ICACHE_ENTRIES - 1));
-      if (icache_enabled && state.icache[li].valid &&
-          (state.icache[li].asn == state.asn || state.icache[li].asm_bit) &&
-          state.icache[li].address == (v & ICACHE_MATCH_MASK)) {
+      if (icache_enabled && icache_line_hit(li, v)) {
         *op = state.icache[li].p_address + (v & ICACHE_BYTE_MASK);
         return true;
       }
@@ -1272,7 +1270,7 @@ int CAlphaCPU::jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
   SDataPageCache &dpc =
       cpu->data_page_cache[0][dpc_index(va)]; // direct-mapped by virt page
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
-      dpc.asn == cpu->state.asn0) {
+      dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
     // Side-effect-free TB fast path. NOT virt2phys - that walks the page table
@@ -1296,6 +1294,7 @@ int CAlphaCPU::jit_read(CAlphaCPU *cpu, u64 va, int size_bits, u64 *out) {
                         : 0;
     dpc.cm = cpu->state.cm;
     dpc.asn = cpu->state.asn0;
+    dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
   }
 
@@ -1620,7 +1619,7 @@ int CAlphaCPU::jit_read_locked(CAlphaCPU *cpu, u64 va, int size_bits,
   const u64 vp = va & ~U64(0x1FFF);
   SDataPageCache &dpc = cpu->data_page_cache[0][dpc_index(va)];
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
-      dpc.asn == cpu->state.asn0) {
+      dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
     const int i = cpu->FindTBEntry(va, ACCESS_READ);
@@ -1639,6 +1638,7 @@ int CAlphaCPU::jit_read_locked(CAlphaCPU *cpu, u64 va, int size_bits,
                         : 0;
     dpc.cm = cpu->state.cm;
     dpc.asn = cpu->state.asn0;
+    dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
   }
 
@@ -1818,7 +1818,7 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
   SDataPageCache &dpc =
       cpu->data_page_cache[1][dpc_index(va)]; // direct-mapped by virt page
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
-      dpc.asn == cpu->state.asn0) {
+      dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
     // Side-effect-free TB fast path on the write cache [1]; bail on a TB miss
@@ -1841,6 +1841,7 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
                         : 0;
     dpc.cm = cpu->state.cm;
     dpc.asn = cpu->state.asn0;
+    dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
   }
 
@@ -1912,7 +1913,7 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
   const u64 vp = va & ~U64(0x1FFF);
   SDataPageCache &dpc = cpu->data_page_cache[1][dpc_index(va)];
   if (dpc.valid && dpc.virt_page == vp && dpc.cm == cpu->state.cm &&
-      dpc.asn == cpu->state.asn0) {
+      dpc.asn == cpu->state.asn0 && dpc.gen == cpu->dpc_gen) {
     phys = dpc.phys_base | (va & U64(0x1FFF));
   } else {
     const int i = cpu->FindTBEntry(va, ACCESS_WRITE);
@@ -1931,6 +1932,7 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
                         : 0;
     dpc.cm = cpu->state.cm;
     dpc.asn = cpu->state.asn0;
+    dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
   }
 
@@ -2267,7 +2269,11 @@ void CAlphaCPU::check_state() {
  *instruction cache, which is implemented, to accomodate self-modifying code.
  *The instruction cache can be disabled if self-modifying code is not expected.
  **/
+// Inside execute() the PALshadow selector is latched once per instruction.
+#undef RREG_SH
+#define RREG_SH _rreg_sh
 void CAlphaCPU::execute() {
+  unsigned _rreg_sh = 0;
   u32 ins;
   int i = 0;
   u64 phys_address;
@@ -2385,6 +2391,7 @@ _next_instruction:
 #endif
 #endif
   state.current_pc = state.pc;
+  _rreg_sh = RREG_SH_LIVE;
 
   //--------------------------------------------------------------------------------
   // This section skips the memory check in SRM. Set the define in config_debug
@@ -3379,6 +3386,8 @@ _next_instruction:
   return;
 #endif
 }
+#undef RREG_SH
+#define RREG_SH RREG_SH_LIVE
 
 #if defined(IDB)
 
@@ -3531,12 +3540,23 @@ int CAlphaCPU::FindTBEntry(u64 virt, int flags) {
       TB_ASN_MATCH(state.tb[t][i]))
     return i;
 
+  // Then the per-page hint.
+  int &hint = tb_hint[t][tb_hint_index(virt)];
+  i = hint;
+  if (state.tb[t][i].valid &&
+      !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask) &&
+      TB_ASN_MATCH(state.tb[t][i])) {
+    state.last_found_tb[t][rw] = i;
+    return i;
+  }
+
   // Otherwise, loop through the TB entries to find a match.
   for (i = 0; i < TB_ENTRIES; i++) {
     if (state.tb[t][i].valid &&
         !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask) &&
         TB_ASN_MATCH(state.tb[t][i])) {
       state.last_found_tb[t][rw] = i;
+      hint = i;
       return i;
     }
   }
@@ -4087,6 +4107,22 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags,
       state.next_tb[t] = 0;
   }
 
+  // Keep the data page cache a subset of the DTB: drop what the replaced
+  // entry covered (eviction or overwrite) and anything cached for the new
+  // entry's range, instead of flushing the whole cache on every fill.
+#ifdef AXP_DPC_FULLFLUSH
+  if (t == TB_INDEX_DATA)
+    flush_data_page_cache();
+  if (0) {
+#else
+  if (t == TB_INDEX_DATA) {
+#endif
+    if (state.tb[t][i].valid)
+      invalidate_data_page_cache_range(state.tb[t][i].virt,
+                                       state.tb[t][i].match_mask);
+    invalidate_data_page_cache_range(virt, match_mask);
+  }
+
   state.tb[t][i].match_mask = match_mask;
   state.tb[t][i].keep_mask = keep_mask;
   state.tb[t][i].virt = virt & match_mask;
@@ -4106,15 +4142,13 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags,
   state.tb[t][i].asn = asn;
   state.tb[t][i].valid = true;
   state.last_found_tb[t][rw] = i;
+  tb_hint[t][tb_hint_index(virt)] = i;
 
 #ifdef ES40_JIT
   if (itb_remap && m_jit)
     m_jit->note_itb_invalidate(); // code page remapped in place -> chains
                                   // re-validate
 #endif
-
-  if (t == TB_INDEX_DATA)
-    flush_data_page_cache();
 
 #if defined(DEBUG_TB_)
 #if defined(IDB)
@@ -4284,10 +4318,12 @@ void CAlphaCPU::tbis_d(u64 virt, int asn) {
         (state.tb[TB_INDEX_DATA][i].asm_bit ||
          state.tb[TB_INDEX_DATA][i].asn == asn)) {
       state.tb[TB_INDEX_DATA][i].valid = false;
+      invalidate_data_page_cache_range(state.tb[TB_INDEX_DATA][i].virt,
+                                       state.tb[TB_INDEX_DATA][i].match_mask);
     }
   }
 
-  flush_data_page_cache();
+  invalidate_data_page_cache_range(virt, ~U64(0x1FFF));
 }
 
 //\}

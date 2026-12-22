@@ -99,11 +99,22 @@ void segv_handler(int signum) {
  *  - Cleans up.
  *  .
  **/
+#ifdef AXP_PGO_GEN
+#include <csignal>
+// PGO training builds (-fprofile-generate): SIGUSR2 writes the profile, since
+// a benchmark run usually ends by killing the emulator.
+extern "C" void __gcov_dump(void);
+static void pgo_dump_handler(int) { __gcov_dump(); }
+#endif
+
 int main_sim(int argc, char *argv[]) {
   const char *filename = 0;
   FILE *f;
 
   print_axpbox_banner("AXPbox Alpha Emulator");
+#ifdef AXP_PGO_GEN
+  signal(SIGUSR2, &pgo_dump_handler);
+#endif
 
 #ifdef HAS_BACKTRACE
   signal(SIGSEGV, &segv_handler);
