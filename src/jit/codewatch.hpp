@@ -8,8 +8,11 @@
  * between blocks to break, so fork/exec-heavy work ran slower than in the
  * interpreter. Instead, every physical page that holds compiled code is
  * marked, and every write into guest RAM (CPU stores, LL/SC, DMA, WriteMem)
- * that lands on a marked page bumps a global sequence number. A flush is only
- * acted on when that number changed since the CPU's last real flush.
+ * that lands on a marked page is appended to a global log. A flush then only
+ * re-checks the blocks on the pages written since the CPU's previous flush.
+ *
+ * The log entry must be made AFTER the write itself: a CPU that sees the entry
+ * re-reads the page's bytes, and it will not look again for this write.
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -27,8 +30,19 @@
 // it. Null until a JIT allocates it (non-JIT builds never do).
 inline uint8_t *axp_code_pages = nullptr;
 inline uint64_t axp_code_npages = 0;
-// Bumped on every write that lands on a marked page.
+// Number of writes logged so far; entry i lives in axp_cw_log[i % kCwLog] as
+// (low 32 bits of i) << 32 | physical page. The index half tells a reader
+// whether the entry has been filled in yet.
+inline constexpr uint64_t kCwLog = 1 << 18;
 inline uint64_t axp_code_write_seq = 0;
+inline uint64_t axp_cw_log[kCwLog] = {};
+
+static inline void axp_log_code_page(uint64_t page) {
+  const uint64_t i =
+      __atomic_fetch_add(&axp_code_write_seq, 1, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&axp_cw_log[i & (kCwLog - 1)], (i << 32) | page,
+                   __ATOMIC_RELEASE);
+}
 
 static inline void axp_note_code_write(uint64_t phys, uint64_t bytes) {
   const uint8_t *cp = axp_code_pages;
@@ -36,10 +50,8 @@ static inline void axp_note_code_write(uint64_t phys, uint64_t bytes) {
     return;
   const uint64_t e = (phys + bytes - 1) >> 13;
   for (uint64_t p = phys >> 13; p <= e && p < axp_code_npages; ++p)
-    if (cp[p]) {
-      __atomic_fetch_add(&axp_code_write_seq, 1, __ATOMIC_RELEASE);
-      return;
-    }
+    if (cp[p])
+      axp_log_code_page(p);
 }
 
 static inline bool axp_is_code_page(uint64_t phys) {

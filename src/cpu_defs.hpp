@@ -191,7 +191,6 @@ static inline u64 dram_read(const char *dram_ptr, u64 phys, int dsize) {
 }
 
 static inline void dram_write(char *dram_ptr, u64 phys, int dsize, u64 data) {
-  axp_note_code_write(phys, (u64)(dsize / 8)); // JIT code-page tracking
   char *p = dram_ptr + phys;
   switch (dsize) {
   case 8:
@@ -207,6 +206,7 @@ static inline void dram_write(char *dram_ptr, u64 phys, int dsize, u64 data) {
     *(u64 *)p = data;
     break;
   }
+  axp_note_code_write(phys, (u64)(dsize / 8)); // JIT code-page tracking
 }
 
 /* Atomic compare-and-swap on a DRAM location for the emulator's MP LL/SC model.
@@ -235,10 +235,11 @@ static inline bool dram_cas64(char *p, u64 expected, u64 desired) {
 #endif
 static inline bool dram_cas(char *dram_ptr, u64 phys, u64 expected, u64 desired,
                             int size) {
-  axp_note_code_write(phys, (u64)(size / 8)); // JIT code-page tracking
   char *p = dram_ptr + phys;
-  return (size == 32) ? dram_cas32(p, (u32)expected, (u32)desired)
-                      : dram_cas64(p, expected, desired);
+  const bool ok = (size == 32) ? dram_cas32(p, (u32)expected, (u32)desired)
+                               : dram_cas64(p, expected, desired);
+  axp_note_code_write(phys, (u64)(size / 8)); // JIT code-page tracking
+  return ok;
 }
 
 /* Unpacked floating point number */

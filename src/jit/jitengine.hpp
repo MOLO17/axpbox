@@ -15,6 +15,8 @@
 #include "../config_debug.hpp" // JIT_VERIFY
 #include <cstdint>
 #include <deque>
+#include <unordered_map>
+#include <vector>
 #ifdef JIT_STATS
 #if defined(_MSC_VER)
 #include <intrin.h> // __rdtsc -- host TSC for the JIT_STATS wall-time split
@@ -64,17 +66,78 @@ public:
   // completed
   typedef uint32_t (*JitFn)(CAlphaCPU *cpu, uint64_t *regs);
 
-  // One compiled exit with a target known at compile time. The exit jumps
-  // straight to body while epoch equals the CPU's chain epoch: within one
-  // epoch no mapping, ASN or code byte has changed, so the check covers
-  // everything the dispatcher would re-validate. Slots belong to the emitted
-  // code (never to a JitBlock, which can be reused while old code still runs)
-  // and are freed with it in reclaim_code().
+  struct JitBlock;
+  // Chain epochs. A block entry point may be jumped to directly only while the
+  // epoch it was validated under is still current:
+  //  - context epoch: page-mapped code. One value per ASN, so switching back to
+  //    a process brings its links back; all are dropped by any I-stream TB
+  //    invalidate and whenever compiled bytes changed.
+  //  - kseg epoch: PAL code and kernel superpage code, whose address IS the
+  //    physical address. Only changed bytes (or I_CTL[SPE]) drop it.
+  // Values come from one counter, so the two kinds never compare equal.
+
+  // One compiled exit with a target known at compile time. Slots belong to the
+  // emitted code (never to a JitBlock, which can be reused while old code still
+  // runs) and are freed with it in reclaim_code().
+  // Target on the same page: the exit's jump itself is patched to the target;
+  // no check is needed, since code running on a page proves its mapping, and
+  // recheck_page() undoes the patches if the page's bytes change. Other
+  // targets: the exit jumps to body while epoch is current.
   struct LinkSlot {
     uint64_t target; // virtual PC this exit continues at
     uint64_t epoch;  // chain epoch body was validated under; 0 = never
     void *body;
+    uint64_t page;  // physical page of the block the exit is in
+    uint8_t *patch; // rel32 of the exit's jump, or null: not patchable
+    int32_t orig;   // its unpatched value (-> the miss path)
+    bool patched;
   };
+  // Everything compiled from one physical page.
+  struct CodeRec {
+    JitBlock *b;
+    void *fn; // null: compile found nothing to compile
+    uint64_t tag, phys, sum;
+    uint32_t len;
+  };
+  struct PageCode {
+    std::vector<CodeRec> recs;
+    std::vector<LinkSlot *> patched;
+    uint64_t stamp = 0; // recheck pass that last looked at this page
+  };
+  static inline bool is_kseg_va(uint64_t pc) { // by address alone
+    return (pc & 1) || (pc >> 41) == 0x7ffffe;
+  }
+  static inline bool is_kseg(const JitBlock &b) { // and really mapped that way
+    return (b.tag & 1) || ((b.tag >> 41) == 0x7ffffe &&
+                           (b.tag & 0x1fffffffffcULL) == b.phys);
+  }
+  inline uint64_t epoch_for(const JitBlock &b) const {
+    return is_kseg(b) ? m_epoch_kseg : m_epoch_ctx;
+  }
+  // b's mapping and bytes were just validated.
+  inline void stamp(JitBlock &b) const { b.vgen = epoch_for(b); }
+  void link(LinkSlot *ls, const JitBlock &b);
+  inline void note_asn(uint32_t asn) {
+    m_cur_asn = asn & 0xff;
+    uint64_t &e = m_asn_epoch[m_cur_asn];
+    if (e <= m_epoch_floor)
+      e = ++m_epoch_ctr;
+    m_epoch_ctx = e;
+    sync_epoch();
+  }
+  inline void invalidate_ctx_links() { // I-stream mappings changed
+    m_epoch_floor = m_epoch_ctr;
+    note_asn(m_cur_asn);
+  }
+  inline void invalidate_all_links() { // compiled bytes changed
+    m_epoch_kseg = ++m_epoch_ctr;
+    invalidate_ctx_links();
+  }
+  inline void begin_recheck() { ++m_recheck_stamp; }
+  // Some byte of a page was written: drop what was compiled from bytes that
+  // changed. True if anything was.
+  bool recheck_page(uint64_t page, const uint8_t *dram);
+
   // Direct-mapped cache for computed jumps, probed inline by compiled code.
   // Same epoch rule as LinkSlot; filled by jit_indirect().
   struct JumpEntry {
@@ -84,14 +147,14 @@ public:
     uint64_t pad;
   };
   static constexpr uint32_t kJumpEntries = 4096;
-  inline void jump_cache_fill(uint64_t pc, void *body) {
-    JumpEntry &j = m_jump_cache[(pc >> 2) & (kJumpEntries - 1)];
-    j.pc = pc;
-    j.epoch = vgen();
-    j.body = body;
+  inline void jump_cache_fill(const JitBlock &b) {
+    JumpEntry &j = m_jump_cache[(b.tag >> 2) & (kJumpEntries - 1)];
+    j.pc = b.tag;
+    j.epoch = epoch_for(b);
+    j.body = b.jit_body;
   }
-  // Mirror of vgen() inside the CPU object, so compiled code reaches it with
-  // one [cpu + offset] load.
+  // Mirror of {context, kseg} epoch inside the CPU object, so compiled code
+  // reaches them with one [cpu + offset] load.
   void set_epoch_mirror(uint64_t *p) {
     m_epoch_mirror = p;
     sync_epoch();
@@ -199,7 +262,8 @@ public:
         dpc_asn; // offsets of READ slot [0][0]
     uint32_t dpc_stride,
         dpc_mask; // direct-mapped page cache: per-slot byte stride, index mask
-    uint32_t dpc_jit_tag, dpc_jit_addend, jit_epoch;
+    uint32_t dpc_jit_tag, dpc_jit_addend, jit_epoch, jit_ctx,
+        state_current_pc;
     uint32_t dpc_write_row; // byte distance from read cache [0] to write cache
                             // [1] (store fast path)
     uint32_t state_cm, state_asn0, dram_ptr, dram_size, state_pc;
@@ -415,16 +479,20 @@ public:
 #ifdef AXP_JIT_WHY
   uint64_t why_itb = 0, why_flush = 0, why_fng = 0, why_reval = 0,
            why_rehash = 0, why_ind_slow = 0;
-  inline void note_itb_invalidate() { ++m_itb_gen; ++why_itb; sync_epoch(); }
+  inline void note_itb_invalidate() {
+    ++m_itb_gen;
+    ++why_itb;
+    invalidate_ctx_links();
+  }
 #else
   inline void note_itb_invalidate() {
     ++m_itb_gen;
-    sync_epoch();
+    invalidate_ctx_links();
   }
 #endif
   inline uint64_t vgen() const {
     return m_itb_gen + m_flush_gen;
-  } // combined validation epoch
+  } // combined validation epoch (trace tier)
 
   // Bail-cause counters (JIT_STATS): why a compiled chain returned to the
   // dispatcher -- a branch/ fall-through cached-link miss vs a computed-jump
@@ -471,13 +539,22 @@ public:
 
 private:
   inline void sync_epoch() {
-    if (m_epoch_mirror)
-      *m_epoch_mirror = vgen();
+    if (m_epoch_mirror) {
+      m_epoch_mirror[0] = m_epoch_ctx;
+      m_epoch_mirror[1] = m_epoch_kseg;
+    }
   }
-  LinkSlot *new_link(uint64_t target) {
-    m_links.push_back({target, 0, nullptr});
+  LinkSlot *new_link(uint64_t target, uint64_t page) {
+    m_links.push_back({target, 0, nullptr, page, nullptr, 0, false});
     return &m_links.back(); // deque: addresses stay valid
   }
+  void unpatch_page(PageCode &pc);
+  uint64_t m_epoch_ctr = 2, m_epoch_floor = 0;
+  uint64_t m_epoch_ctx = 1, m_epoch_kseg = 2; // epoch 0 marks an empty slot
+  uint64_t m_asn_epoch[256] = {1};
+  uint32_t m_cur_asn = 0;
+  uint64_t m_recheck_stamp = 0;
+  std::unordered_map<uint64_t, PageCode> m_pages;
   uint64_t *m_epoch_mirror = nullptr;
   std::deque<LinkSlot> m_links;
   alignas(64) JumpEntry m_jump_cache[kJumpEntries] = {};
@@ -490,7 +567,7 @@ private:
   int m_cpu_id;
   uint64_t m_recorded;
   uint64_t m_itb_gen =
-      1; // (starts at 1: epoch 0 marks empty link slots) current ITB generation (bumped on every I-stream TB invalidate)
+      0; // current ITB generation (bumped on every I-stream TB invalidate)
   uint64_t m_proc_gen = 0;  // bumped by flush_non_global() (lazy ASM-clear drop)
   uint64_t m_flush_gen = 0; // current icache-flush generation (bumped by
                             // flush(); lazy IC_FLUSH/IMB)

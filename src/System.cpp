@@ -368,12 +368,17 @@ CSystem::CPCIDMAWriteGuard::CPCIDMAWriteGuard(CSystem *sys, bool active)
 }
 
 CSystem::CPCIDMAWriteGuard::~CPCIDMAWriteGuard() {
+  axp_note_code_write(noted_addr, noted_bytes); // DMA into a JIT code page
   if (system)
     system->pci_dma_write_leave();
 }
 
 void CSystem::CPCIDMAWriteGuard::invalidate(u64 address, size_t bytes) {
-  axp_note_code_write(address, bytes); // DMA into a JIT code page
+  // The caller writes after this call; the log entry has to follow the write,
+  // so make it on the next call or when the guard ends.
+  axp_note_code_write(noted_addr, noted_bytes);
+  noted_addr = address;
+  noted_bytes = bytes;
   if (system)
     system->cpu_clear_external_locks(address, bytes);
 }
@@ -710,7 +715,6 @@ void CSystem::WriteMem(u64 address, int dsize, u64 data,
     return;
   }
 
-  axp_note_code_write(a, (u64)(dsize / 8)); // JIT code-page tracking
   p = (u8 *)memory + a;
 
   switch (dsize) {
@@ -726,6 +730,7 @@ void CSystem::WriteMem(u64 address, int dsize, u64 data,
   default:
     *((u64 *)p) = endian_64((u64)data);
   }
+  axp_note_code_write(a, (u64)(dsize / 8)); // JIT code-page tracking
 }
 
 /**

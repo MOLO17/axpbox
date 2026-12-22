@@ -54,10 +54,15 @@ class CJitEngine; // JIT block-cache engine (ES40_JIT builds)
 /// Byte numer of an address in an ICache entry.
 #define ICACHE_BYTE_MASK (u64)(ICACHE_INDEX_MASK << 2)
 /// Number of entries in each Translation Buffer
-#ifndef AXP_TB_ENTRIES
-#define AXP_TB_ENTRIES 128 // EV68: 128-entry DTB and ITB
-#endif
-#define TB_ENTRIES AXP_TB_ENTRIES
+// Translation buffers. A real EV68 has 128 fully associative entries; software
+// cannot tell the size (it must invalidate whatever it changes), and every miss
+// costs a trip through PALcode, so model a much larger one: 8 KB pages live in
+// a set-associative part, pages with a granularity hint in a small extra part.
+#define TB_SETS 512
+#define TB_WAYS 4
+#define TB_BIG 64
+#define TB_BIG_BASE (TB_SETS * TB_WAYS)
+#define TB_ENTRIES (TB_BIG_BASE + TB_BIG)
 
 /**
  * \brief Emulated CPU.
@@ -324,14 +329,20 @@ private:
     u32 gen;       // dpc_gen at fill time; a slot hits only while it matches
     bool valid;
     // Compiled code's view of the slot. jit_tag is virt_page while host_base
-    // is usable and 1 otherwise (never equal to a page address), so a single
-    // compare covers valid + page + DRAM + alignment. jit_addend turns a
-    // guest VA into a host pointer: host = va + jit_addend.
+    // | jit_ctx(cm, asn) while host_base is usable, and the address of a page
+    // that belongs to another slot otherwise, so a single compare covers valid
+    // + page + mode + ASN + DRAM + alignment. jit_addend turns a guest VA into
+    // a host pointer: host = va + jit_addend.
     u64 jit_tag;
     u64 jit_addend;
+    static inline u64 jit_ctx(int cm, int asn) { // bits 3..12
+      return ((u64)(cm & 3) << 3) | ((u64)(asn & 0xff) << 5);
+    }
+    static inline u64 jit_tag_none(u64 slot) { return (slot ^ 1) << 13; }
     inline void jit_sync() {
       jit_addend = host_base - virt_page;
-      jit_tag = (valid && host_base) ? virt_page : 1;
+      jit_tag = (valid && host_base) ? (virt_page | jit_ctx(cm, asn))
+                                     : jit_tag_none(dpc_index(virt_page));
     }
   } data_page_cache[2][kDpcEntries]; // [rw][dpc_index(va)]; [0]=read, [1]=write
   u32 dpc_gen = 1; // bumped by flush_data_page_cache(): O(1) invalidate-all
@@ -352,8 +363,8 @@ private:
       data_page_cache[0][i].host_base =
           0; // valid==false => host_base==0, so the JIT can drop its valid load
       data_page_cache[1][i].host_base = 0;
-      data_page_cache[0][i].jit_tag = 1;
-      data_page_cache[1][i].jit_tag = 1;
+      data_page_cache[0][i].jit_tag = SDataPageCache::jit_tag_none(i);
+      data_page_cache[1][i].jit_tag = SDataPageCache::jit_tag_none(i);
     }
   }
 
@@ -374,7 +385,7 @@ private:
         if (d.valid && !((d.virt_page ^ vp) & match_mask)) {
           d.valid = false;
           d.host_base = 0;
-          d.jit_tag = 1;
+          d.jit_tag = SDataPageCache::jit_tag_none(dpc_index(vp));
         }
       }
     }
@@ -382,12 +393,17 @@ private:
 
   // FindTBEntry hint: per-TB direct-mapped VA-page -> entry index. Verified on
   // use, so a stale hint only costs the fallback scan.
+  // Way holding a live entry for virt in TB t (flags as FindTBEntry), or -1.
+  static inline int tb_set(u64 virt) {
+    return (int)(((virt >> 13) ^ (virt >> 25)) & (TB_SETS - 1));
+  }
   static constexpr int kTbHintEntries = 256;
   int tb_hint[2][kTbHintEntries] = {};
   static inline int tb_hint_index(u64 va) {
     return (int)((va >> 13) & (kTbHintEntries - 1));
   }
 
+  void jit_note_ictl(); // I_CTL written: superpage mapping may have changed
   // ASN switch: bump the chain epoch so compiled chain edges revalidate through
   // the asn-keyed lookup paths (the chain guard checks tag+epoch only). No-op
   // in non-JIT builds.
@@ -397,14 +413,17 @@ private:
   // JIT block-discovery engine (per-CPU), allocated in init().
   CJitEngine *m_jit = nullptr;
   s64 m_jit_budget = 0; // instruction ceiling for a compiled chain
-  u64 m_jit_epoch = 0; // copy of the engine's chain epoch, [cpu + offset] for
-                       // compiled code
+  u64 m_jit_epoch[2] = {}; // copies of the engine's chain epochs, reached as
+                           // [cpu + offset] by compiled code
+  u64 m_jit_ctx = 0;       // jit_ctx(cm, asn0) of the running context
+  int m_jit_spe = 0;       // I_CTL[SPE] the kseg blocks were entered under
   void *m_link_from =
       nullptr; // JitBlock* whose successor link the dispatcher should patch
   void jit_run(int budget);    // drives the ES40_JIT lane via the interpreter
   void jit_flush_blocks();     // invalidate all discovered JIT blocks
   void jit_mark_code(u64 phys, u32 n_instr); // code-page write tracking
   u64 m_jit_seen_seq = 0; // axp_code_write_seq at this CPU's last real flush
+  void jit_consume_code_writes(); // re-check pages written since last time
   void jit_flush_blocks_asm(); // invalidate only !asm_global blocks (preserve
                                // global PAL across ASN flush)
   // Compiled-block memory helpers: load size_bits from va into *out / store
@@ -594,10 +613,16 @@ private:
       int access[2][4]; /**< Access permitted [read/write][current mode]*/
       int fault[3];     /**< Fault on access [read/write/execute]*/
       bool valid;       /**< Valid entry*/
+      u32 gen_all;      /**< tb_gen_all when filled; older = invalidated */
+      u32 gen_proc;     /**< tb_gen_proc when filled; matters if !asm_bit */
     } tb[2]
         [TB_ENTRIES]; /**< Unified Dstream TB model plus Istream TB entries */
 
-    int next_tb[2]; /**< Number of next translation buffer entry to use */
+    u32 tb_gen_all[2];  /**< bumped by tbia: O(1) invalidate-all */
+    u32 tb_gen_proc[2]; /**< bumped by tbiap: O(1) invalidate non-ASM */
+    int tb_nbig[2];     /**< granularity-hint entries in use */
+    int next_tb[2]; /**< Next granularity-hint entry to use */
+    u8 tb_victim[2][TB_SETS]; /**< Next way to replace per set */
     int last_found_tb[2]
                      [2]; /**< Number of last translation buffer entry found */
     u32 rem_ins_in_page;  /**< Number of instructions remaining in current page
@@ -608,6 +633,12 @@ private:
     bool pal_vms; /**< True if the PALcode base is 0x8000 (=VMS PALcode base) */
     int irq_h_timer[6]; /**< Timers for delayed IRQ_H[0:5] assertion */
   } state; /**< Determines CPU state that needs to be saved to the state file */
+
+  // Entry survives every tbia/tbiap since it was filled.
+  template <class E> inline bool tb_live(int t, const E &e) const {
+    return e.valid && e.gen_all == state.tb_gen_all[t] &&
+           (e.asm_bit || e.gen_proc == state.tb_gen_proc[t]);
+  }
 
   u64 last_dtb_virt[2]; /**< DTB_TAG0/1 staging registers for DTB_PTE0/1 writes
                          */

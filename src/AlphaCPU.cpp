@@ -171,7 +171,9 @@ void CAlphaCPU::init() {
         (uint32_t)((char *)&data_page_cache[0][0].jit_tag - (char *)this);
     o.dpc_jit_addend =
         (uint32_t)((char *)&data_page_cache[0][0].jit_addend - (char *)this);
-    o.jit_epoch = (uint32_t)((char *)&m_jit_epoch - (char *)this);
+    o.jit_epoch = (uint32_t)((char *)&m_jit_epoch[0] - (char *)this);
+    o.jit_ctx = (uint32_t)((char *)&m_jit_ctx - (char *)this);
+    o.state_current_pc = (uint32_t)((char *)&state.current_pc - (char *)this);
     static_assert(sizeof(SDataPageCache) == 64, "compiled code shifts by 6");
     o.dpc_stride = (uint32_t)sizeof(data_page_cache[0][0]);
     o.dpc_mask = (uint32_t)kDpcMask;
@@ -194,7 +196,7 @@ void CAlphaCPU::init() {
     o.pal_base = (uint32_t)((char *)&state.pal_base - (char *)this);
     o.sde = (uint32_t)((char *)&state.sde - (char *)this);
     m_jit->set_offsets(o);
-    m_jit->set_epoch_mirror(&m_jit_epoch);
+    m_jit->set_epoch_mirror(m_jit_epoch);
   }
 #endif
 
@@ -437,7 +439,16 @@ static double max_mips = 0.0;
 void CAlphaCPU::jit_note_asn_change() {
 #ifdef ES40_JIT
   if (m_jit)
-    m_jit->note_itb_invalidate();
+    m_jit->note_asn((u32)state.asn);
+#endif
+}
+
+void CAlphaCPU::jit_note_ictl() {
+#ifdef ES40_JIT
+  if (m_jit && state.i_ctl_spe != m_jit_spe) {
+    m_jit_spe = state.i_ctl_spe;
+    m_jit->invalidate_all_links();
+  }
 #endif
 }
 
@@ -446,13 +457,44 @@ void CAlphaCPU::jit_flush_blocks() {
   if (!m_jit)
     return;
   // Only a write to a page holding compiled code can make compiled code
-  // stale; otherwise the flush keeps every block and chain (see codewatch).
-  const u64 seq = axp_code_seq();
-  if (seq != m_jit_seen_seq || !axp_code_pages) {
-    m_jit_seen_seq = seq;
+  // stale; everything else keeps its blocks and links (see codewatch).
+  jit_consume_code_writes();
+  m_jit->flush_clean();
+}
+
+// Re-check the blocks on every code page written since this CPU last looked.
+void CAlphaCPU::jit_consume_code_writes() {
+  if (!axp_code_pages) {
     m_jit->flush();
-  } else
-    m_jit->flush_clean();
+    return;
+  }
+  const u64 from = m_jit_seen_seq;
+  u64 end = axp_code_seq();
+  if (end == from)
+    return;
+  if (end - from > kCwLog / 2) { // log may have wrapped: check everything
+    m_jit_seen_seq = end;
+    m_jit->flush();
+    return;
+  }
+  bool changed = false;
+  u64 last = ~U64(0);
+  m_jit->begin_recheck();
+  for (u64 i = from; i < end; ++i) {
+    const u64 e = __atomic_load_n(&axp_cw_log[i & (kCwLog - 1)],
+                                  __ATOMIC_ACQUIRE);
+    if ((u32)(e >> 32) != (u32)i) { // another CPU is still filling this entry
+      end = i;                      // in: not ordered before us, so next time
+      break;
+    }
+    const u64 page = (u32)e;
+    if (page != last)
+      changed |= m_jit->recheck_page(page, (const uint8_t *)dram_ptr);
+    last = page;
+  }
+  m_jit_seen_seq = end;
+  if (changed)
+    m_jit->invalidate_all_links();
 }
 
 // Mark the physical pages a just-compiled block was built from. A page that
@@ -468,19 +510,25 @@ void CAlphaCPU::jit_mark_code(u64 phys, u32 n_instr) {
       axp_code_pages[p] = 1;
       fresh = true;
     }
-  if (fresh)
+  if (fresh) {
     for (int c = 0; c < cSystem->get_cpu_num(); ++c)
       if (cSystem->get_cpu(c))
         cSystem->get_cpu(c)->flush_data_page_cache();
+    // A store already under way on another CPU may still have missed the mark:
+    // have everybody re-check the page at their next flush.
+    for (u64 p = phys >> 13; p <= e && p < axp_code_npages; ++p)
+      axp_log_code_page(p);
+  }
 }
 
 // ASM-bit-clear icache flush (process/ASN switch, ITB_IAP): keep the global PAL
 // blocks compiled instead of recompiling them on every such flush (the dominant
 // JIT cost in PAL-heavy code).
 void CAlphaCPU::jit_flush_blocks_asm() {
-  if (m_jit)
-    m_jit->flush_non_global(axp_code_seq() != m_jit_seen_seq ||
-                            !axp_code_pages);
+  if (m_jit) {
+    jit_consume_code_writes();
+    m_jit->flush_non_global(false);
+  }
 }
 
 static u32 jit_compile_threshold() {
@@ -718,11 +766,12 @@ void CAlphaCPU::jit_run(int budget) {
     // interrupt or delayed timer is pending. Compiled blocks don't run the
     // per-instruction polls, so run the interpreter.
     if (b && b->code && b->phys == start_phys && (int)b->prefix_len <= budget &&
-        !state.check_int && !state.check_timers &&
+        // (no interrupt is taken in PALmode, so PAL code need not wait)
+        (!state.check_int || (start_virt & 1)) && !state.check_timers &&
         (!(b->tag & 1) ||
          state.sde)) // PALmode block: its shadow-register remap assumes SDE
     {
-      b->vgen = m_jit->vgen(); // phys validated + lookup proved flush-fresh:
+      m_jit->stamp(*b); // phys validated + lookup proved flush-fresh:
                                // refresh the chain epoch
       // after a block has dispatched 8x, promote it to a single-block trace (a
       // future trace head). Dispatch-counted for now -- it undercounts chained
@@ -1253,11 +1302,7 @@ void CAlphaCPU::jit_run(int budget) {
       // successor pointer so it jumps straight in instead of returning
       if (m_link_from) {
         m_jit->note_link_bail();
-        CJitEngine::LinkSlot *ls = (CJitEngine::LinkSlot *)m_link_from;
-        if (ls->target == b->tag && b->jit_body) {
-          ls->body = b->jit_body;
-          ls->epoch = b->vgen; // stamped above: phys + bytes just validated
-        }
+        m_jit->link((CJitEngine::LinkSlot *)m_link_from, *b);
         m_link_from = nullptr;
       }
       m_jit_budget =
@@ -1265,6 +1310,7 @@ void CAlphaCPU::jit_run(int budget) {
 #ifdef JIT_STATS
       const uint64_t _comp_t0 = jit_rdtsc();
 #endif
+      m_jit_ctx = SDataPageCache::jit_ctx(state.cm, state.asn0);
       const u32 done = b->code(this, &state.r[0]);
 #ifdef JIT_STATS
       const uint64_t _comp_tsc =
@@ -1393,7 +1439,8 @@ void CAlphaCPU::jit_run(int budget) {
       // Tiered: interpret a block jit_compile_threshold() times before
       // paying for a compile (env AXP_JIT_THRESHOLD, default 32; 1 = old
       // compile-on-first-sight behaviour).
-      if (!nb->compiled && ++nb->cold_runs >= jit_compile_threshold())
+      if (!nb->compiled && ++nb->cold_runs >= jit_compile_threshold()) {
+        jit_mark_code(nb->phys, nb->n_instr); // before the bytes are read
         m_jit->compile_block(
             nb, (const uint8_t *)dram_ptr, dram_size,
             (void *)&CAlphaCPU::jit_read, (void *)&CAlphaCPU::jit_write,
@@ -1407,8 +1454,7 @@ void CAlphaCPU::jit_run(int budget) {
             (void *)&CAlphaCPU::jit_ftoi, (void *)&CAlphaCPU::jit_fltl,
             (void *)&CAlphaCPU::jit_fp_read, (void *)&CAlphaCPU::jit_fp_write,
             (void *)&CAlphaCPU::jit_fltv);
-      if (nb->code)
-        jit_mark_code(nb->phys, nb->hash_len);
+      }
     }
   }
 }
@@ -1692,6 +1738,50 @@ int CAlphaCPU::jit_fltv(CAlphaCPU *cpu, u32 ins) {
   const u32 fa = (ins >> 21) & 0x1f, fb = (ins >> 16) & 0x1f, fc = ins & 0x1f;
   const u32 fn = (ins >> 5) & 0x7ff;
   UFP u;
+  // The compiled code stored this instruction's address in current_pc (GO_PAL
+  // saves it as the exception address). A trap moves state.pc.
+  const u64 next_pc = cpu->state.pc = cpu->state.current_pc + 4;
+  if ((ins >> 26) == 0x16) { // FLTI forms not inlined: rounding modes, /SUI
+    switch (fn & 0x3f) {
+    case 0x00:
+      f[fc] = cpu->ieee_fadd(f[fa], f[fb], ins, DT_S, false);
+      break;
+    case 0x01:
+      f[fc] = cpu->ieee_fadd(f[fa], f[fb], ins, DT_S, true);
+      break;
+    case 0x02:
+      f[fc] = cpu->ieee_fmul(f[fa], f[fb], ins, DT_S);
+      break;
+    case 0x03:
+      f[fc] = cpu->ieee_fdiv(f[fa], f[fb], ins, DT_S);
+      break;
+    case 0x20:
+      f[fc] = cpu->ieee_fadd(f[fa], f[fb], ins, DT_T, false);
+      break;
+    case 0x21:
+      f[fc] = cpu->ieee_fadd(f[fa], f[fb], ins, DT_T, true);
+      break;
+    case 0x22:
+      f[fc] = cpu->ieee_fmul(f[fa], f[fb], ins, DT_T);
+      break;
+    case 0x23:
+      f[fc] = cpu->ieee_fdiv(f[fa], f[fb], ins, DT_T);
+      break;
+    case 0x2c:
+      f[fc] = cpu->ieee_cvtts(f[fb], ins);
+      break;
+    case 0x2f:
+      f[fc] = cpu->ieee_cvtfi(f[fb], ins);
+      break;
+    case 0x3c:
+      f[fc] = cpu->ieee_cvtif(f[fb], ins, DT_S);
+      break;
+    case 0x3e:
+      f[fc] = cpu->ieee_cvtif(f[fb], ins, DT_T);
+      break;
+    }
+    return cpu->state.pc != next_pc ? 2 : 0;
+  }
   switch (fn) {
   case 0x0a5:
   case 0x4a5:
@@ -1759,9 +1849,7 @@ int CAlphaCPU::jit_fltv(CAlphaCPU *cpu, u32 ins) {
       break; // CVTGQ
     }
   }
-  return cpu->state.exc_sum
-             ? 2
-             : 0; // exc_sum != 0 => vax_trap GO_PAL'd -> caller honors state.pc
+  return cpu->state.pc != next_pc ? 2 : 0; // 2: caller honors state.pc
 }
 
 // JIT load-locked helper (static). LDx_L: the verify-checked load PLUS cpu_lock
@@ -2246,10 +2334,12 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
     break;   // IC_FLUSH (lazy flush + deferred reclaim)
   case 0x09: // CM (current mode)
     cpu->state.cm = (int)(value >> 3) & 3;
+    cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
     cpu->state.check_int = true;
     break;
   case 0x0b: // IER_CM: write CM, then fall into IER
     cpu->state.cm = (int)(value >> 3) & 3;
+    cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
     cpu->state.check_int = true;
     [[fallthrough]];
   case 0x0a: // IER
@@ -2274,6 +2364,7 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
     cpu->state.sde = (value >> 7) & 1;
     cpu->state.hwe = (value >> 12) & 1;
     cpu->state.i_ctl_va_mode = (int)(value >> 15) & 3;
+    cpu->jit_note_ictl();
     break;
   case 0x14:
     cpu->state.pctr_ctl = value & U64(0xffffffffffffffdf);
@@ -2321,16 +2412,18 @@ void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
     if (!cpu->state.sde)
       return nullptr;
     cpu->m_jit->note_jmp_hit();
-    cpu->m_jit->jump_cache_fill(target, b->jit_body);
+    cpu->m_jit->jump_cache_fill(*b);
     return b->jit_body;
   }
+  if ((target >> 63) && cpu->state.cm != 0)
+    return nullptr; // user code at a kernel address: dispatcher -> ACV
   // Native target. FAST PATH: validated under the current epoch (lookup proved
   // flush-fresh, so a vgen mismatch here means an ITB invalidate) -- chain with
   // no re-translation.
-  const u64 gen = cpu->m_jit->vgen();
+  const u64 gen = cpu->m_jit->epoch_for(*b);
   if (b->vgen == gen) {
     cpu->m_jit->note_jmp_hit();
-    cpu->m_jit->jump_cache_fill(target, b->jit_body);
+    cpu->m_jit->jump_cache_fill(*b);
     return b->jit_body;
   }
   // SLOW PATH (only right after an ITB invalidate): the in-frame chain bypasses
@@ -2356,7 +2449,7 @@ void *CAlphaCPU::jit_indirect(CAlphaCPU *cpu, u64 target) {
   }
   b->vgen = gen; // re-validated -> fast path henceforth
   cpu->m_jit->note_jmp_hit();
-  cpu->m_jit->jump_cache_fill(target, b->jit_body);
+  cpu->m_jit->jump_cache_fill(*b);
   return b->jit_body;
 }
 #endif
@@ -3695,38 +3788,42 @@ int CAlphaCPU::FindTBEntry(u64 virt, int flags) {
 
   int rw = (flags & ACCESS_WRITE) ? 1 : 0;
 
-#define TB_ASN_MATCH(entry)                                                    \
-  ((entry).asm_bit || ((entry).asn == ((t == TB_INDEX_ITB) ? asn : state.asn0)))
+#define TB_HIT(entry)                                                          \
+  ((entry).valid && !(((entry).virt ^ virt) & (entry).match_mask) &&           \
+   (entry).gen_all == state.tb_gen_all[t] &&                                   \
+   ((entry).asm_bit ||                                                         \
+    ((entry).asn == ((t == TB_INDEX_ITB) ? asn : state.asn0) &&                \
+     (entry).gen_proc == state.tb_gen_proc[t])))
 
   // Try last match first; this is a good quess, especially in the ITB
   int i = state.last_found_tb[t][rw];
-  if (state.tb[t][i].valid &&
-      !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask) &&
-      TB_ASN_MATCH(state.tb[t][i]))
+  if (TB_HIT(state.tb[t][i]))
     return i;
 
-  // Then the per-page hint.
-  int &hint = tb_hint[t][tb_hint_index(virt)];
-  i = hint;
-  if (state.tb[t][i].valid &&
-      !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask) &&
-      TB_ASN_MATCH(state.tb[t][i])) {
-    state.last_found_tb[t][rw] = i;
-    return i;
-  }
-
-  // Otherwise, loop through the TB entries to find a match.
-  for (i = 0; i < TB_ENTRIES; i++) {
-    if (state.tb[t][i].valid &&
-        !((state.tb[t][i].virt ^ virt) & state.tb[t][i].match_mask) &&
-        TB_ASN_MATCH(state.tb[t][i])) {
+  const int s = tb_set(virt) * TB_WAYS;
+  for (i = s; i < s + TB_WAYS; i++)
+    if (TB_HIT(state.tb[t][i])) {
       state.last_found_tb[t][rw] = i;
-      hint = i;
       return i;
     }
+
+  // Pages with a granularity hint: per-page hint, then all of them.
+  if (state.tb_nbig[t]) {
+    int &hint = tb_hint[t][tb_hint_index(virt)];
+    i = hint;
+    if (TB_HIT(state.tb[t][i])) {
+      state.last_found_tb[t][rw] = i;
+      return i;
+    }
+    for (i = TB_BIG_BASE; i < TB_BIG_BASE + state.tb_nbig[t]; i++)
+      if (TB_HIT(state.tb[t][i])) {
+        state.last_found_tb[t][rw] = i;
+        hint = i;
+        return i;
+      }
   }
 
-#undef TB_ASN_MATCH
+#undef TB_HIT
   return -1;
 }
 
@@ -4246,14 +4343,20 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags,
   }
 
   i = -1;
-  for (int j = 0; j < TB_ENTRIES; j++) {
-    if (state.tb[t][j].valid &&
-        !((state.tb[t][j].virt ^ virt) & state.tb[t][j].match_mask) &&
-        (state.tb[t][j].asm_bit || state.tb[t][j].asn == asn)) {
+  const int set = tb_set(virt) * TB_WAYS;
+  for (int k = 0; k < TB_WAYS + state.tb_nbig[t]; k++) {
+    const int j = k < TB_WAYS ? set + k : TB_BIG_BASE + k - TB_WAYS;
+    const auto &te = state.tb[t][j];
+    if (tb_live(t, te) && !((te.virt ^ virt) & te.match_mask) &&
+        (te.asm_bit || te.asn == asn)) {
       i = j;
       break;
     }
   }
+  // An entry of the other kind (hint <-> no hint) cannot be reused in place.
+  int drop = -1;
+  if (i >= 0 && (i >= TB_BIG_BASE) != ((pte_flags & 0x60) != 0))
+    drop = i;
 
 #ifdef ES40_JIT
   // A same-(virt,asn) ITB overwrite with a DIFFERENT physical is a code-page
@@ -4265,11 +4368,27 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags,
                          (state.tb[t][i].phys != (pte_phys & phys_mask));
 #endif
 
-  if (i < 0) {
-    i = state.next_tb[t];
-    state.next_tb[t]++;
-    if (state.next_tb[t] == TB_ENTRIES)
-      state.next_tb[t] = 0;
+  if (drop >= 0) {
+    if (t == TB_INDEX_DATA)
+      invalidate_data_page_cache_range(state.tb[t][drop].virt,
+                                       state.tb[t][drop].match_mask);
+    state.tb[t][drop].valid = false;
+    i = -1;
+  }
+  if (i < 0 && (pte_flags & 0x60)) {
+    i = TB_BIG_BASE + state.next_tb[t];
+    if (state.next_tb[t] >= state.tb_nbig[t])
+      state.tb_nbig[t] = state.next_tb[t] + 1;
+    state.next_tb[t] = (state.next_tb[t] + 1) % TB_BIG;
+  } else if (i < 0) {
+    for (int j = set; j < set + TB_WAYS && i < 0; j++)
+      if (!tb_live(t, state.tb[t][j]))
+        i = j;
+    if (i < 0) {
+      u8 &v = state.tb_victim[t][set / TB_WAYS];
+      i = set + v;
+      v = (u8)((v + 1) % TB_WAYS);
+    }
   }
 
   // Keep the data page cache a subset of the DTB: drop what the replaced
@@ -4306,8 +4425,11 @@ void CAlphaCPU::add_tb(u64 virt, u64 pte_phys, u64 pte_flags, int flags,
   state.tb[t][i].asm_bit = (int)pte_flags & 0x10;
   state.tb[t][i].asn = asn;
   state.tb[t][i].valid = true;
+  state.tb[t][i].gen_all = state.tb_gen_all[t];
+  state.tb[t][i].gen_proc = state.tb_gen_proc[t];
   state.last_found_tb[t][rw] = i;
-  tb_hint[t][tb_hint_index(virt)] = i;
+  if (i >= TB_BIG_BASE)
+    tb_hint[t][tb_hint_index(virt)] = i;
 
 #ifdef ES40_JIT
   if (itb_remap && m_jit)
@@ -4405,9 +4527,8 @@ void CAlphaCPU::add_tb_i(u64 virt, u64 pte) {
  **/
 void CAlphaCPU::tbia(int flags) {
   int t = (flags & ACCESS_EXEC) ? TB_INDEX_ITB : TB_INDEX_DATA;
-  int i;
-  for (i = 0; i < TB_ENTRIES; i++)
-    state.tb[t][i].valid = false;
+  state.tb_gen_all[t]++; // no live entry keeps the old number
+  state.tb_nbig[t] = 0;
   state.last_found_tb[t][0] = 0;
   state.last_found_tb[t][1] = 0;
   state.next_tb[t] = 0;
@@ -4430,10 +4551,7 @@ void CAlphaCPU::tbia(int flags) {
  **/
 void CAlphaCPU::tbiap(int flags) {
   int t = (flags & ACCESS_EXEC) ? TB_INDEX_ITB : TB_INDEX_DATA;
-  int i;
-  for (i = 0; i < TB_ENTRIES; i++)
-    if (!state.tb[t][i].asm_bit)
-      state.tb[t][i].valid = false;
+  state.tb_gen_proc[t]++; // non-ASM entries with an older number are dead
 
   if (t == TB_INDEX_DATA)
     flush_data_page_cache();
@@ -4476,15 +4594,14 @@ void CAlphaCPU::tbis(u64 virt, int flags) {
 void CAlphaCPU::tbis_d(u64 virt, int asn) {
   int i;
 
-  for (i = 0; i < TB_ENTRIES; i++) {
-    if (state.tb[TB_INDEX_DATA][i].valid &&
-        !((state.tb[TB_INDEX_DATA][i].virt ^ virt) &
-          state.tb[TB_INDEX_DATA][i].match_mask) &&
-        (state.tb[TB_INDEX_DATA][i].asm_bit ||
-         state.tb[TB_INDEX_DATA][i].asn == asn)) {
-      state.tb[TB_INDEX_DATA][i].valid = false;
-      invalidate_data_page_cache_range(state.tb[TB_INDEX_DATA][i].virt,
-                                       state.tb[TB_INDEX_DATA][i].match_mask);
+  const int set = tb_set(virt) * TB_WAYS;
+  for (int k = 0; k < TB_WAYS + state.tb_nbig[TB_INDEX_DATA]; k++) {
+    i = k < TB_WAYS ? set + k : TB_BIG_BASE + k - TB_WAYS;
+    auto &te = state.tb[TB_INDEX_DATA][i];
+    if (te.valid && !((te.virt ^ virt) & te.match_mask) &&
+        (te.asm_bit || te.asn == asn)) {
+      te.valid = false;
+      invalidate_data_page_cache_range(te.virt, te.match_mask);
     }
   }
 

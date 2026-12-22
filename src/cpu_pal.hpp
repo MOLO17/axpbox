@@ -138,7 +138,6 @@
   if ((function & 0xc0) == 0x40) {                                             \
     if (function & 1) {                                                        \
       state.asn = (int)(state.r[REG_2] >> 39) & 0xff;                          \
-      flush_data_page_cache();                                                 \
       jit_note_asn_change();                                                   \
     }                                                                          \
     if (function & 2) {                                                        \
@@ -219,6 +218,7 @@
       state.sde = (state.r[REG_2] >> 7) & 1;                                   \
       state.hwe = (state.r[REG_2] >> 12) & 1;                                  \
       state.i_ctl_va_mode = (int)(state.r[REG_2] >> 15) & 3;                   \
+      jit_note_ictl();                                                         \
       break;                                                                   \
                                                                                \
     case 0x12: /* ic_flush_asm */                                              \
@@ -259,7 +259,6 @@
                                                                                \
     case 0x25: /* DTB_ASN0 */                                                  \
       state.asn0 = (int)(state.r[REG_2] >> 56);                                \
-      flush_data_page_cache();                                                 \
       break;                                                                   \
                                                                                \
     case 0x26: /* DTB_ALTMODE */                                               \
@@ -302,7 +301,6 @@
                                                                                \
     case 0xa5: /* DTB_ASN1 */                                                  \
       state.asn1 = (int)(state.r[REG_2] >> 56);                                \
-      flush_data_page_cache();                                                 \
       break;                                                                   \
                                                                                \
     case 0xc0: /* CC */                                                        \

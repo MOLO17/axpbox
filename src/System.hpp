@@ -199,6 +199,8 @@ public:
 
   private:
     CSystem *system;
+    u64 noted_addr = 0; // range to log as written once the write is done
+    size_t noted_bytes = 0;
   };
 
   // LDx_L: record locked range + loaded value
