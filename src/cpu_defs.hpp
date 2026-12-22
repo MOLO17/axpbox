@@ -537,6 +537,8 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
         _dpc.gen = dpc_gen;                                                    \
         _dpc.valid = true;                                                     \
         _dpc.jit_sync();                                                       \
+        if (_dpc_rw)                                                           \
+          axp_recheck_write_slot(_dpc, phys_address);                          \
       }                                                                        \
     } else {                                                                   \
       /* PAL privileged access (NO_CHECK, VPTE, ALT, etc) — skip cache */    \

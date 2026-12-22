@@ -1,6 +1,7 @@
 /* ES40 emulator -- JIT engine implementation. */
 #ifdef ES40_JIT
 
+#include <algorithm>
 #include "jitengine.hpp"
 #include <cassert>
 #include <chrono> // note_exec times its own stats-print I/O (excluded from the wall-clock RPCC)
@@ -827,6 +828,10 @@ static inline uint64_t src_hash(const uint8_t *p, uint32_t n_instr) {
     h *= 1099511628211ULL;
   }
   return h;
+}
+
+bool CJitEngine::source_current(const JitBlock &b, const uint8_t *dram) {
+  return b.src_sum == src_hash(dram + b.phys, b.hash_len);
 }
 
 bool CJitEngine::bytes_unchanged(const JitBlock &b, uint64_t phys_pc,
@@ -3281,10 +3286,14 @@ void CJitEngine::compile_block(
 
   // Hash before emitting: if another CPU writes the page meanwhile, the hash
   // must be the one of the older bytes.
-  const uint64_t sum = src_hash(dram + phys, b->n_instr);
+  // Stop at the page end, like the compiled code: what follows in physical
+  // memory is some unrelated page.
+  const uint32_t n_hash =
+      (uint32_t)std::min<uint64_t>(b->n_instr, (page_end - phys) / 4);
+  const uint64_t sum = src_hash(dram + phys, n_hash);
   if (plen == 0) { // remembered, so that a rewrite of the page retries it
     m_pages[phys >> 13].recs.push_back(
-        {b, nullptr, b->tag, phys, sum, b->n_instr});
+        {b, nullptr, b->tag, phys, sum, n_hash});
     return;
   }
 #ifdef JIT_REGPROF
@@ -3694,10 +3703,10 @@ void CJitEngine::compile_block(
                          body_off); // chained re-entry (past prologue)
   b->body_off = (uint32_t)body_off; // to restore jit_body on revalidate
   b->src_sum = sum; // source fingerprint (revalidate vs self-mod)
-  b->hash_len = b->n_instr;     // freeze the hash extent (n_instr drifts)
+  b->hash_len = n_hash;     // freeze the hash extent (n_instr drifts)
   b->prefix_len = plen;
   m_pages[phys >> 13].recs.push_back(
-      {b, (void *)fn, b->tag, phys, sum, b->n_instr});
+      {b, (void *)fn, b->tag, phys, sum, n_hash});
 #ifndef JIT_VERIFY
   for (const auto &pp : patches) {
     uint8_t *at = (uint8_t *)(void *)fn + pp.second;

@@ -462,6 +462,35 @@ void CAlphaCPU::jit_flush_blocks() {
   m_jit->flush_clean();
 }
 
+#ifdef JIT_VERIFY
+// True if b's source was rewritten. Until this CPU's next IMB the old code may
+// still be run (so may a real I-cache), but then the write must be waiting in
+// the log: if it is not, the tracking lost it.
+bool CAlphaCPU::jit_verify_stale(const void *block) {
+  const auto &b = *(const CJitEngine::JitBlock *)block;
+  if (CJitEngine::source_current(b, (const uint8_t *)dram_ptr))
+    return false;
+  static std::atomic<u64> n_wait{0}, n_lost{0};
+  for (int tries = 0; tries < 2000; ++tries) { // writer may be about to log it
+    const u64 end = axp_code_seq();
+    for (u64 i = m_jit_seen_seq; i < end; ++i)
+      if ((u32)axp_cw_log[i & (kCwLog - 1)] == (u32)(b.phys >> 13)) {
+        if (n_wait++ < 50)
+          printf("[JIT][VERIFY] CPU%d old code at %016llx, write waits for IMB\n",
+                 (int)state.iProcNum, (unsigned long long)b.tag);
+        return true;
+      }
+    std::this_thread::sleep_for(std::chrono::microseconds(1));
+  }
+  if (n_lost++ < 50)
+    printf("[JIT][VERIFY] LOST CODE WRITE MISMATCH CPU%d at %016llx phys "
+           "%016llx\n",
+           (int)state.iProcNum, (unsigned long long)b.tag,
+           (unsigned long long)b.phys);
+  return true;
+}
+#endif
+
 // Re-check the blocks on every code page written since this CPU last looked.
 void CAlphaCPU::jit_consume_code_writes() {
   if (!axp_code_pages) {
@@ -501,24 +530,18 @@ void CAlphaCPU::jit_consume_code_writes() {
 // becomes a code page loses any cached direct-store pointer on every CPU, so
 // later stores to it go through a path that notes the write.
 void CAlphaCPU::jit_mark_code(u64 phys, u32 n_instr) {
-  if (!axp_code_pages || !n_instr)
+  const u64 p = phys >> 13; // compiled code never crosses a page end
+  if (!axp_code_pages || !n_instr || p >= axp_code_npages || axp_code_pages[p])
     return;
-  bool fresh = false;
-  const u64 e = (phys + 4 * (u64)n_instr - 1) >> 13;
-  for (u64 p = phys >> 13; p <= e && p < axp_code_npages; ++p)
-    if (!axp_code_pages[p]) {
-      axp_code_pages[p] = 1;
-      fresh = true;
-    }
-  if (fresh) {
-    for (int c = 0; c < cSystem->get_cpu_num(); ++c)
-      if (cSystem->get_cpu(c))
-        cSystem->get_cpu(c)->flush_data_page_cache();
-    // A store already under way on another CPU may still have missed the mark:
-    // have everybody re-check the page at their next flush.
-    for (u64 p = phys >> 13; p <= e && p < axp_code_npages; ++p)
-      axp_log_code_page(p);
-  }
+  axp_code_pages[p] = 1;
+  // Order the mark before the clearing: see axp_recheck_write_slot().
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (int c = 0; c < cSystem->get_cpu_num(); ++c)
+    if (cSystem->get_cpu(c))
+      cSystem->get_cpu(c)->flush_data_page_cache();
+  // A store already under way on another CPU may still have missed the mark:
+  // have everybody re-check the page at their next flush.
+  axp_log_code_page(p);
 }
 
 // ASM-bit-clear icache flush (process/ASN switch, ITB_IAP): keep the global PAL
@@ -1057,6 +1080,8 @@ void CAlphaCPU::jit_run(int budget) {
         if (vtr && seg + 1 < nseg && state.pc != vtr->segs[seg + 1].guest_pc)
           break; // path left the fused trace -> side-exit
       }          // end per-segment interp loop
+      if (clean && jit_verify_stale(b))
+        clean = false;
       if (clean) {
         // HW_MTPR verify: a compiled block writes IPR fields directly in LIVE
         // state (its GPR writes go to jr scratch). Snapshot the writable IPR
@@ -2100,6 +2125,7 @@ int CAlphaCPU::jit_write(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
     dpc.jit_sync();
+    axp_recheck_write_slot(dpc, phys);
   }
 
   if (phys < cpu->dram_size)
@@ -2193,6 +2219,7 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     dpc.gen = cpu->dpc_gen;
     dpc.valid = true;
     dpc.jit_sync();
+    axp_recheck_write_slot(dpc, phys);
   }
 
   u64 expected = 0;

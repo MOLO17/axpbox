@@ -423,6 +423,9 @@ private:
   void jit_flush_blocks();     // invalidate all discovered JIT blocks
   void jit_mark_code(u64 phys, u32 n_instr); // code-page write tracking
   u64 m_jit_seen_seq = 0; // axp_code_write_seq at this CPU's last real flush
+#ifdef JIT_VERIFY
+  bool jit_verify_stale(const void *block);
+#endif
   void jit_consume_code_writes(); // re-check pages written since last time
   void jit_flush_blocks_asm(); // invalidate only !asm_global blocks (preserve
                                // global PAL across ASN flush)

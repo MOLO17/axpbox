@@ -44,6 +44,21 @@ static inline void axp_log_code_page(uint64_t page) {
                    __ATOMIC_RELEASE);
 }
 
+// Call after publishing a direct write path to a page (a data-page-cache slot
+// of the write row). Another CPU may have marked the page as code since we
+// looked, and cleared our slots before we filled this one. With the fence,
+// either we see its mark here or its clearing comes after our fill.
+template <class Slot>
+static inline void axp_recheck_write_slot(Slot &d, uint64_t phys) {
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  const uint8_t *cp = axp_code_pages;
+  if (cp && (phys >> 13) < axp_code_npages &&
+      __atomic_load_n(&cp[phys >> 13], __ATOMIC_RELAXED)) {
+    d.host_base = 0;
+    d.jit_sync();
+  }
+}
+
 static inline void axp_note_code_write(uint64_t phys, uint64_t bytes) {
   const uint8_t *cp = axp_code_pages;
   if (!cp || !bytes)

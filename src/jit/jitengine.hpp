@@ -134,6 +134,8 @@ public:
     invalidate_ctx_links();
   }
   inline void begin_recheck() { ++m_recheck_stamp; }
+  // Is b still what its source bytes say right now? (JIT_VERIFY)
+  static bool source_current(const JitBlock &b, const uint8_t *dram);
   // Some byte of a page was written: drop what was compiled from bytes that
   // changed. True if anything was.
   bool recheck_page(uint64_t page, const uint8_t *dram);
