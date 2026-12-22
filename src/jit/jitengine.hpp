@@ -99,9 +99,15 @@ public:
                    // code bytes). Both counters are monotonic, so one sum
                    // compare detects either changing
                    // -- the single chain guard (see emit_chain / jit_indirect).
+    uint64_t proc_gen; // m_proc_gen at last validation; a !asm_global block is
+                       // dropped (lazily) when flush_non_global() bumps it
     uint64_t flush_gen; // icache-flush generation at which the code bytes were
                         // last hash-validated; stale => lookup misses and
                         // revalidate_flushed() re-hashes (lazy IC_FLUSH)
+    uint32_t cold_runs; // interpreted passes since record; compiled only once
+                        // this reaches the compile threshold (tiering: cold
+                        // code -- boot scripts, one-shot exec -- is never
+                        // worth an asmjit compile)
     uint32_t hot; // dispatches since record; at the promote threshold -> form a
                   // trace
 #ifdef JIT_REGPROF
@@ -221,7 +227,7 @@ public:
   inline JitBlock *lookup(uint64_t virt_pc, uint32_t asn) {
     JitBlock &b = m_blocks[index_of(virt_pc)];
     return (b.valid && b.flush_gen == m_flush_gen && b.tag == virt_pc &&
-            (b.asm_global || b.asn == asn))
+            (b.asm_global || (b.asn == asn && b.proc_gen == m_proc_gen)))
                ? &b
                : nullptr;
   }
@@ -402,6 +408,7 @@ private:
   uint64_t m_recorded;
   uint64_t m_itb_gen =
       0; // current ITB generation (bumped on every I-stream TB invalidate)
+  uint64_t m_proc_gen = 0;  // bumped by flush_non_global() (lazy ASM-clear drop)
   uint64_t m_flush_gen = 0; // current icache-flush generation (bumped by
                             // flush(); lazy IC_FLUSH/IMB)
   uint64_t m_code_bytes;    // compiled bytes since last reclaim (see flush())

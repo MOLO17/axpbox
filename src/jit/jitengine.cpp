@@ -836,7 +836,8 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   // so the code can't have changed. (flush_gen-stale must NOT take this no-hash
   // path -- post-IMB needs the hash.)
   if (b.valid && b.flush_gen == m_flush_gen && b.tag == virt_pc &&
-      (b.asm_global || b.asn == asn) && b.phys == phys_pc) {
+      (b.asm_global || (b.asn == asn && b.proc_gen == m_proc_gen)) &&
+      b.phys == phys_pc) {
     b.n_instr = n_instr;
     return &b;
   }
@@ -848,6 +849,7 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
       b.phys == phys_pc && b.src_sum == src_hash(dram + phys_pc, b.hash_len)) {
     b.valid = true;
     b.flush_gen = m_flush_gen;
+  b.proc_gen = m_proc_gen;
     b.n_instr = n_instr;
     b.jit_body = (void *)((uint8_t *)(void *)b.code +
                           b.body_off); // restore chained re-entry
@@ -879,6 +881,7 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   b.n_instr = n_instr;
   b.valid = true;
   b.flush_gen = m_flush_gen;
+  b.proc_gen = m_proc_gen;
   b.code = nullptr;
   b.jit_body =
       nullptr; // not compiled yet -> cached links to us must miss until compile
@@ -892,6 +895,7 @@ CJitEngine::JitBlock *CJitEngine::record(uint64_t virt_pc, uint64_t phys_pc,
   b.prefix_len = 0;
   b.compiled = false;
   b.hot = 0; // fresh block: restart the trace-promotion counter
+  b.cold_runs = 0;
 #ifdef JIT_REGPROF
   b.rp_hits = 0; // fresh block: restart the exec counter (resurrect/revalidate
                  // keep theirs)
@@ -923,6 +927,7 @@ CJitEngine::JitBlock *CJitEngine::revalidate_flushed(uint64_t virt_pc,
   b.valid = true; // flush_non_global() may have cleared it; the hash just
                   // re-validated the bytes
   b.flush_gen = m_flush_gen;
+  b.proc_gen = m_proc_gen;
   b.vgen = m_itb_gen + m_flush_gen; // phys + code bytes just validated
   b.jit_body = (void *)((uint8_t *)(void *)b.code + b.body_off);
   return &b;
@@ -1074,12 +1079,12 @@ void CJitEngine::flush_non_global() {
     flush();
     return;
   }
-  for (int i = 0; i < kCacheEntries; ++i) {
-    if (!m_blocks[i].asm_global) {
-      m_blocks[i].valid = false;
-      m_blocks[i].jit_body = nullptr;
-    }
-  }
+  // LAZY (was a walk of all 256K slots, ~28 MB, on every process switch):
+  // non-global blocks now miss in lookup() until revalidate_flushed()
+  // re-hashes them, and the ITB epoch bump makes every compiled chain edge
+  // re-validate through the dispatcher instead of tailing into a dropped block.
+  ++m_proc_gen;
+  ++m_itb_gen;
   for (int i = 0; i < kTraceEntries;
        ++i) { // a trace spanning any !asm_global segment depends on a
               // soft-dropped block -> drop it too

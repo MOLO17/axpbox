@@ -438,6 +438,15 @@ void CAlphaCPU::jit_flush_blocks_asm() {
     m_jit->flush_non_global();
 }
 
+static u32 jit_compile_threshold() {
+  static const u32 t = [] {
+    const char *e = getenv("AXP_JIT_THRESHOLD");
+    const long v = e ? strtol(e, nullptr, 10) : 32;
+    return (u32)(v < 1 ? 1 : v);
+  }();
+  return t;
+}
+
 void CAlphaCPU::jit_run(int budget) {
   if (m_jit)
     m_jit->reclaim_if_pending(); // deferred code reclaim, here at a safe point
@@ -1239,7 +1248,10 @@ void CAlphaCPU::jit_run(int budget) {
       CJitEngine::JitBlock *nb =
           m_jit->record(start_virt, start_phys, start_asn, start_asm, n,
                         (const uint8_t *)dram_ptr);
-      if (!nb->compiled)
+      // Tiered: interpret a block jit_compile_threshold() times before
+      // paying for a compile (env AXP_JIT_THRESHOLD, default 32; 1 = old
+      // compile-on-first-sight behaviour).
+      if (!nb->compiled && ++nb->cold_runs >= jit_compile_threshold())
         m_jit->compile_block(
             nb, (const uint8_t *)dram_ptr, dram_size,
             (void *)&CAlphaCPU::jit_read, (void *)&CAlphaCPU::jit_write,
