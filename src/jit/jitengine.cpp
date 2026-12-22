@@ -2530,6 +2530,59 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // -> set_pc, interp re-runs) / 2 arith trap (op ran + GO_PAL already set
     // state.pc -> return as-is).
     if (op == OP_FLTV) {
+      Label fdone = a.new_label();
+      // T-float arithmetic with chopped rounding (/C): what compilers emit for
+      // integer division. SSE with round-to-zero gives the same bits as long
+      // as both operands and the result are ordinary numbers; everything else
+      // (zero, denormal, Inf, NaN, a result that may have overflowed to the
+      // largest number or underflowed) goes through the helper.
+      const uint32_t f16 = (ins >> 5) & 0x7ff;
+      if ((ins >> 26) == 0x16 && (f16 & 0xfc) == 0x20 && (f16 >> 8) != 7) {
+        static const uint32_t mxcsr_chop = 0x7f80, mxcsr_nearest = 0x1f80;
+        Label slow = a.new_label();
+        auto ordinary = [&](const x86::Vec &x) { // 1 <= exponent <= 0x7fd
+          a.movq(x86::rax, x);
+          a.shr(x86::rax, imm(52));
+          a.and_(x86::eax, imm(0x7ff));
+          a.dec(x86::eax);
+          a.cmp(x86::eax, imm(0x7fd));
+          a.jae(slow);
+        };
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(slow);
+        a.bt(x86::qword_ptr(x86::rbp, m_off.fpcr), imm(56));
+        a.jnc(slow); // INE not yet recorded
+        a.movq(x86::xmm0,
+               x86::qword_ptr(x86::rbp, m_off.f_base + 8u * (uint32_t)ra));
+        a.movq(x86::xmm1,
+               x86::qword_ptr(x86::rbp, m_off.f_base + 8u * (uint32_t)rb));
+        ordinary(x86::xmm0);
+        ordinary(x86::xmm1);
+        a.mov(x86::rcx, imm((uint64_t)&mxcsr_chop));
+        a.ldmxcsr(x86::dword_ptr(x86::rcx));
+        switch (f16 & 3) {
+        case 0:
+          a.addsd(x86::xmm0, x86::xmm1);
+          break;
+        case 1:
+          a.subsd(x86::xmm0, x86::xmm1);
+          break;
+        case 2:
+          a.mulsd(x86::xmm0, x86::xmm1);
+          break;
+        default:
+          a.divsd(x86::xmm0, x86::xmm1);
+          break;
+        }
+        a.mov(x86::rcx, imm((uint64_t)&mxcsr_nearest));
+        a.ldmxcsr(x86::dword_ptr(x86::rcx));
+        ordinary(x86::xmm0);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        a.movq(x86::qword_ptr(x86::rbp, m_off.f_base + 8u * (uint32_t)rc),
+               x86::xmm0);
+        a.jmp(fdone);
+        a.bind(slow);
+      }
       a.mov(x86::r10, imm(b->tag + 4 * (uint64_t)i));
       a.mov(x86::qword_ptr(x86::rbp, m_off.state_current_pc), x86::r10);
       emit_call(fltv_helper,
@@ -2549,6 +2602,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
       a.bind(ok);
+      a.bind(fdone);
       continue;
     }
 
