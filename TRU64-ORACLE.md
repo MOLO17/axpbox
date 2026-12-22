@@ -17,6 +17,13 @@ licences to use them.
 | CPU: O(1) cache flushes, 128-entry TBs, targeted DTB-fill invalidation | Faster interpreter for a guest that flushes its caches and TLBs often, as Tru64 does. |
 | JIT: compile only hot blocks; make flush_non_global() lazy | The JIT compiles only code that runs often and keeps it through Tru64's frequent TLB flushes. |
 | JIT: share compiled blocks across processes | Processes that run the same program at the same address reuse each other's compiled code: fork children, shells, shared libraries and Oracle server processes. |
+| JIT: keep compiled code through Tru64's frequent icache flushes | Writes to pages that hold compiled code are tracked, so a cache flush discards code only when it could have changed. |
+| JIT: direct exit links, inline jump cache, single-compare memory path, cold slow paths | Compiled blocks jump straight to each other, and an ordinary load or store needs a single check. |
+| JIT: per-ASN link epochs, patched same-page jumps, per-page code recheck, larger hashed TB | Process switches no longer break the links between compiled blocks. |
+| JIT: raise the interrupt poll flag only when something is deliverable | Compiled code stops for interrupts only when there is one to take. |
+| JIT: inline T-float arithmetic with chopped rounding | More floating-point work runs as compiled code. |
+| JIT: close code-page marking race, keep fingerprints inside the page, verify stale code | Correctness fixes for guest code that is rewritten while two CPUs run. |
+| JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. This is most of the gain on short SQL statements. |
 
 ## Build
 
@@ -70,10 +77,31 @@ sys0 = tsunami
 
 ## Results
 
-Measured on an Intel Xeon host from 2013, with the same Tru64 5.1B system
-and Oracle 9.2.0.1 database (2 emulated CPUs):
+All results use the same Tru64 5.1B system and Oracle 9.2.0.1 database,
+with 2 emulated CPUs.
 
-| Test | Upstream build with the disk fix | This branch |
+Current version against the first version published here (up to "JIT:
+share compiled blocks across processes"), on an Intel Xeon E5-2667 v4
+host. Average seconds, lower is better:
+
+| Test | First version | Current version |
+|---|---|---|
+| SQL statements, one session | 5.33 | 1.87 |
+| SQL statements, two sessions | 7.92 | 3.37 |
+| PL/SQL loop, one session | 2.18 | 0.55 |
+| PL/SQL loop, two sessions | 1.85 | 0.48 |
+| Statement parsing | 3.85 | 1.84 |
+| Insert 20,000 rows | 1.85 | 0.94 |
+| Update 20,000 rows | 6.90 | 2.32 |
+| Sort | 3.16 | 1.14 |
+| Cached table scan | 2.29 | 0.99 |
+
+The host was shared and the versions ran hours apart (one run of the
+first, two of the current), so treat the gains as approximate.
+
+Upstream against the first version, on an older Intel Xeon host from 2013:
+
+| Test | Upstream build with the disk fix | First version |
 |---|---|---|
 | Tru64 boot | 101 s | 68 s |
 | One PL/SQL session (300,000-iteration loop) | 49 s | 16 s |
@@ -82,6 +110,10 @@ and Oracle 9.2.0.1 database (2 emulated CPUs):
 
 The database was created on this setup (catalog and catproc VALID, no
 invalid objects), and the data survived database and system restarts with
-no errors in the Oracle alert log. In the JIT's check mode, 1.94 billion
-compiled-block runs were compared against the interpreter with no
-mismatches.
+no errors in the Oracle alert log. In the JIT's check mode
+(`-DCMAKE_CXX_FLAGS=-DJIT_VERIFY`), the current version booted Tru64 and
+ran the whole Oracle benchmark: about 5.7 billion compiled-block runs were
+compared against the interpreter with no mismatches. Check mode leaves out
+a few direct memory shortcuts, so the normal build was tested separately:
+three parallel copies of a 400 MB data file were identical after a reboot,
+and Oracle's `dbv` found no corrupt blocks in the data files.
