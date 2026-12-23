@@ -175,15 +175,18 @@
       break;                                                                   \
                                                                                \
     case 0x09: /* CM */                                                        \
+      ++idle_seq;                                                              \
       state.cm = (int)(state.r[REG_2] >> 3) & 3;                               \
       state.check_int = true;                                                  \
       break;                                                                   \
                                                                                \
     case 0x0b: /* IER_CM */                                                    \
+      ++idle_seq;                                                              \
       state.cm = (int)(state.r[REG_2] >> 3) & 3;                               \
       state.check_int = true;                                                  \
       [[fallthrough]];                                                         \
     case 0x0a: /* IER */                                                       \
+      ++idle_seq;                                                              \
       state.asten = (int)(state.r[REG_2] >> 13) & 1;                           \
       state.sien = (int)(state.r[REG_2] >> 13) & 0xfffe;                       \
       state.pcen = (int)(state.r[REG_2] >> 29) & 3;                            \

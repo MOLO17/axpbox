@@ -171,6 +171,8 @@ public:
 #define PANIC_ASKSHUTDOWN 2
 #define PANIC_LISTING 4
   void clear_clock_int(int ProcNum);
+  bool all_cpus_idle();
+  void wake_idle_cpus(class CAlphaCPU *except);
   // ack interprocessor interrupt: clear MISC<IPINTR>, drop b_irq<3>
   void clear_ipi(int ProcNum);
   u64 get_c_misc();

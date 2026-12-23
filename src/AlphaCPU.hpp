@@ -35,6 +35,8 @@
 #define INCLUDED_ALPHACPU_H
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 #include "System.hpp"
 #include "SystemComponent.hpp"
@@ -110,6 +112,9 @@ public:
 
   bool get_waiting() { return state.wait_for_start; };
   void stop_waiting() { state.wait_for_start = false; };
+  /// Nothing to do on this CPU: parked, or spinning in the idle loop.
+  bool is_idle() const { return state.wait_for_start || idle_deep.load(); }
+  void wake_if_sleeping() { idle_wake(); }
 #ifdef IDB
   u64 get_current_pc_physical();
   u64 get_instruction_count();
@@ -290,6 +295,44 @@ private:
   // runs. This is the last sync timestamp; the delta since it (when cc_ena) is
   // added to state.cc each jit_run, then it's reset to now.
   std::chrono::steady_clock::time_point cc_last_sync;
+
+  // Idle sleep. Tru64's idle thread polls memory for work and never executes
+  // WTINT, so an idle guest keeps one host core busy per CPU. idle_poll() runs
+  // between batches and recognises a kernel spin: same PC, same registers, no
+  // mode/IPL change since. A CPU sleeps only when every CPU has been spinning
+  // for kIdleDeep: nobody is left to post work through memory, so whatever
+  // comes next starts with an interrupt, and that wakes the sleeper. While any
+  // CPU works the others keep polling; short sleeps there cost 15-25% in
+  // Oracle tests on a loaded host. A wrong guess costs time, never state.
+  static constexpr int kIdleMaxAge = 48;      // batches a snapshot stays in use
+  static constexpr int kIdleStepBudget = 128; // batch size once idle
+  static constexpr u64 kIdleWork = 200000; // more instructions between two
+                                           // looks than a clock tick runs
+  static constexpr std::chrono::milliseconds kIdleDeep{50};  // before sleeping
+  static constexpr std::chrono::milliseconds kIdleMaxSleep{2};
+  bool idle_sleep_enabled = true;
+  bool idle_spinning = false; // recently seen spinning: use small batches
+  int idle_age = 0;
+  u32 idle_seq = 0;      // bumped by every CM/IER write
+  u32 idle_snap_seq = 0; // idle_seq when the snapshot was taken
+  u64 idle_pc = 1;       // snapshot (odd = none)
+  u64 idle_regs[31];
+  std::chrono::steady_clock::time_point idle_from;  // spinning since
+  u64 idle_icount = 0; // instruction_count when last seen spinning
+  std::mutex idle_mutex;
+  std::condition_variable idle_cv;
+  std::atomic<bool> idle_deep{false};     // spinning for kIdleDeep, still is
+  std::atomic<bool> idle_sleeping{false}; // in (or about to enter) the wait
+  bool idle_kicked = false;               // under idle_mutex
+  void idle_poll();
+  void idle_leave();
+  inline void idle_wake() {
+    if (idle_sleeping.load()) {
+      std::lock_guard<std::mutex> g(idle_mutex);
+      idle_kicked = true;
+      idle_cv.notify_one();
+    }
+  }
 
   // DRAM fast-path cache
   char *dram_ptr; // cSystem->PtrToMem(0) - host pointer to base es40 ram array
@@ -945,6 +988,7 @@ inline void CAlphaCPU::irq_h(int number, bool assert, int delay) {
       state.eir |= (U64(0x1) << number);
       state.check_int = true;
     }
+    idle_wake(); // after the flags: idle_poll() re-checks them before waiting
 
     return;
   }

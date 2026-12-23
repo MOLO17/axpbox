@@ -56,6 +56,9 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <xmmintrin.h> // _mm_setcsr: pin host MXCSR for the JIT SSE FP path
 #endif
+#if defined(__linux__)
+#include <sys/prctl.h> // PR_SET_TIMERSLACK for short idle sleeps
+#endif
 
 void CAlphaCPU::release_threads() {
   try {
@@ -65,7 +68,77 @@ void CAlphaCPU::release_threads() {
   }
 }
 
+/**
+ * This CPU has something to do again. It may post work for the others through
+ * memory alone, so get them polling.
+ **/
+void CAlphaCPU::idle_leave() {
+  if (idle_deep.exchange(false))
+    cSystem->wake_idle_cpus(this);
+}
+
+/**
+ * Sleep until the next interrupt when all guest CPUs are spinning in the
+ * kernel waiting for work. See the comment at idle_sleep_enabled.
+ **/
+void CAlphaCPU::idle_poll() {
+  using namespace std::chrono;
+  // Only kernel code with timer and device interrupts enabled, nothing pending
+  if ((state.pc & 1) || state.cm != 0 || (state.eien & 6) != 6 ||
+      state.pal_vms || state.check_int || state.check_timers) {
+    if (state.cm != 0)
+      idle_spinning = false;
+    idle_leave();
+    idle_pc = 1;
+    return;
+  }
+
+  if (idle_pc != state.pc || idle_snap_seq != idle_seq ||
+      memcmp(idle_regs, state.r, sizeof(idle_regs)) != 0) {
+    const bool fresh = (idle_pc & 1) || idle_snap_seq != idle_seq;
+    if (fresh || ++idle_age > kIdleMaxAge) {
+      if (!fresh)
+        idle_spinning = false;
+      idle_leave();
+      idle_age = 0;
+      idle_pc = state.pc;
+      idle_snap_seq = idle_seq;
+      memcpy(idle_regs, state.r, sizeof(idle_regs));
+    }
+    return;
+  }
+
+  // Spinning
+  idle_age = 0;
+  idle_spinning = true;
+  const auto now = steady_clock::now();
+  if (state.instruction_count - idle_icount > kIdleWork)
+    idle_from = now; // did real work since the last look
+  idle_icount = state.instruction_count;
+  if (now - idle_from < kIdleDeep)
+    return;
+  idle_deep = true;
+
+  auto until = now + kIdleMaxSleep;
+  if (state.iProcNum == 0 && next_timer_fire < until) // CPU 0 fires the tick
+    until = next_timer_fire;
+  if (until <= now)
+    return;
+  std::unique_lock<std::mutex> lk(idle_mutex);
+  idle_kicked = false;
+  idle_sleeping = true;
+  // Published before looking: a CPU that leaves idle after the look, or an
+  // interrupt raised after it, finds idle_sleeping set and kicks us.
+  if (cSystem->all_cpus_idle() && !state.check_int && !state.check_timers &&
+      !StopThread)
+    idle_cv.wait_until(lk, until, [this] { return idle_kicked; });
+  idle_sleeping = false;
+}
+
 void CAlphaCPU::run() {
+#if defined(__linux__)
+  prctl(PR_SET_TIMERSLACK, 1000); // idle sleeps are short: 1 us, not 50
+#endif
   try {
     mySemaphore.wait();
     while (state.wait_for_start) {
@@ -98,12 +171,15 @@ void CAlphaCPU::run() {
     for (;;) {
       if (StopThread)
         return;
+      const int budget = idle_spinning ? kIdleStepBudget : 2000;
 #ifdef ES40_JIT
-      jit_run(2000);
+      jit_run(budget);
 #else
-      for (int i = 0; i < 2000; i++)
+      for (int i = 0; i < budget; i++)
         execute();
 #endif
+      if (idle_sleep_enabled)
+        idle_poll();
       if (cSystem && cSystem->IsSystemResetRequested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         continue;
@@ -131,6 +207,7 @@ void CAlphaCPU::init() {
   last_dtb_virt[0] = last_dtb_virt[1] = 0;
 
   cpu_hz = myCfg->get_num_value("speed", true, 500000000);
+  idle_sleep_enabled = myCfg->get_bool_value("idle_sleep", true);
 #ifdef ES40_JIT
   // With the JIT, PALcode runs natively (compiled like any other guest code)
   // rather than being shortcut by the high-level vmspal routines, so the
@@ -2445,16 +2522,19 @@ void CAlphaCPU::jit_hw_mtpr(CAlphaCPU *cpu, u32 function, u64 value) {
     cpu->flush_icache();
     break;   // IC_FLUSH (lazy flush + deferred reclaim)
   case 0x09: // CM (current mode)
+    ++cpu->idle_seq;
     cpu->state.cm = (int)(value >> 3) & 3;
     cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
     if (cpu->int_deliverable())
       cpu->state.check_int = true;
     break;
   case 0x0b: // IER_CM: write CM, then fall into IER
+    ++cpu->idle_seq;
     cpu->state.cm = (int)(value >> 3) & 3;
     cpu->m_jit_ctx = SDataPageCache::jit_ctx(cpu->state.cm, cpu->state.asn0);
     [[fallthrough]];
   case 0x0a: // IER
+    ++cpu->idle_seq;
     cpu->state.asten = (int)(value >> 13) & 1;
     cpu->state.sien = (int)(value >> 13) & 0xfffe;
     cpu->state.pcen = (int)(value >> 29) & 3;

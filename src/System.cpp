@@ -2645,6 +2645,22 @@ void CSystem::panic(char *message, int flags) {
 }
 
 /**
+ * Idle sleep support (see CAlphaCPU::idle_poll).
+ **/
+bool CSystem::all_cpus_idle() {
+  for (int i = 0; i < iNumCPUs; i++)
+    if (!acCPUs[i]->is_idle())
+      return false;
+  return true;
+}
+
+void CSystem::wake_idle_cpus(CAlphaCPU *except) {
+  for (int i = 0; i < iNumCPUs; i++)
+    if (acCPUs[i] != except)
+      acCPUs[i]->wake_if_sleeping();
+}
+
+/**
  * Clear the clock interrupt for a specific CPU. Used by the CPU to acknowledge
  *the interrupt.
  **/
