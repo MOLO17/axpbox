@@ -24,6 +24,7 @@ licences to use them.
 | JIT: inline T-float arithmetic with chopped rounding | More floating-point work runs as compiled code. |
 | JIT: close code-page marking race, keep fingerprints inside the page, verify stale code | Correctness fixes for guest code that is rewritten while two CPUs run. |
 | JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. Short SQL statements gain the most from it. |
+| CPU: sleep while every guest CPU is idle | An idle Tru64 no longer keeps one host core busy per emulated CPU. |
 
 ## Build
 
@@ -74,6 +75,9 @@ sys0 = tsunami
 - Two CPUs work: Tru64 starts the second CPU, and two Oracle sessions run
   in about half the time they take on one CPU.
 - The JIT turns itself on in a JIT build. No setting is needed.
+- When all emulated CPUs are idle, they sleep until the next interrupt.
+  While one of them works, the others still use a full host core each. To
+  turn this off, set `idle_sleep = false` on each CPU.
 
 ## Results
 
@@ -99,6 +103,10 @@ host. Average seconds, lower is better:
 The host was shared and the versions ran hours apart (one run of the
 first, two of the current), so treat the gains as approximate.
 
+An idle Tru64 with the database open used about 200% host CPU (two cores)
+before the idle change and 13-15% after it. On a busy host the test system
+used up to 62%. Benchmark times stayed the same.
+
 Upstream against the first version, on an older Intel Xeon host from 2013:
 
 | Test | Upstream build with the disk fix | First version |
@@ -112,8 +120,9 @@ The database was created on this setup (catalog and catproc VALID, no
 invalid objects), and the data survived database and system restarts with
 no errors in the Oracle alert log. In the JIT's check mode
 (`-DCMAKE_CXX_FLAGS=-DJIT_VERIFY`), the current version booted Tru64 and
-ran the whole Oracle benchmark: about 5.7 billion compiled-block runs were
+ran the whole Oracle benchmark: about 11.3 billion compiled-block runs were
 compared against the interpreter with no mismatches. Check mode leaves out
-a few direct memory shortcuts, so the normal build was tested separately:
+a few direct memory shortcuts, so the normal build was tested separately,
+just before the idle change, which does not touch disk or memory access:
 three parallel copies of a 400 MB data file were identical after a reboot,
 and Oracle's `dbv` found no corrupt blocks in the data files.
