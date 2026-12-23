@@ -59,7 +59,7 @@ sys0 = tsunami
   cpu1 = ev68cb { speed = 800M; }
   serial0 = serial { port = 21264; action = ""; }
   pci0.15 = ali_ide { }
-  pci0.7 = ali { vga_console = false; }
+  pci0.7 = ali { vga_console = false; timezone = "utc+48y"; }
   pci0.4 = dec21143 { adapter = "<host interface>"; mac = "08-00-2B-E5-40-00"; }
   pci0.3 = sym53c810
   {
@@ -74,6 +74,11 @@ sys0 = tsunami
   Tru64 here.
 - Two CPUs work: Tru64 starts the second CPU, and two Oracle sessions run
   in about half the time they take on one CPU.
+- Keep `timezone = "utc+48y"`. Tru64 counts the hardware clock's year from
+  1952. Without this setting it reports "preposterous time in TOY clock" at
+  boot and continues from the last time saved on disk, so its clock falls
+  further behind with every restart. If your system is already behind, set
+  the time once as root with `date -u mmddHHMMyyyy.SS` (UTC).
 - The JIT turns itself on in a JIT build. No setting is needed.
 - When all emulated CPUs are idle, they sleep until the next interrupt.
   While one of them works, the others still use a full host core each. To
