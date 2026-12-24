@@ -25,6 +25,7 @@ licences to use them.
 | JIT: close code-page marking race, keep fingerprints inside the page, verify stale code | Correctness fixes for guest code that is rewritten while two CPUs run. |
 | JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. Short SQL statements gain the most from it. |
 | CPU: sleep while every guest CPU is idle | An idle Tru64 no longer keeps one host core busy per emulated CPU. |
+| JIT: fewer host instructions per guest instruction | Guest registers stay in host registers, a run of stack accesses is checked once, and integer code is shorter. Loop-heavy code such as PL/SQL gains the most. |
 
 ## Build
 
@@ -91,9 +92,10 @@ with 2 emulated CPUs.
 
 Current version against the first version published here (up to "JIT:
 share compiled blocks across processes"), on an Intel Xeon E5-2667 v4
-host. Average seconds, lower is better:
+host. Average seconds, lower is better. These runs predate the last change in the
+table above ("fewer host instructions per guest instruction"):
 
-| Test | First version | Current version |
+| Test | First version | Later version |
 |---|---|---|
 | SQL statements, one session | 5.33 | 1.87 |
 | SQL statements, two sessions | 7.92 | 3.37 |
@@ -112,6 +114,11 @@ An idle Tru64 with the database open used about 200% host CPU (two cores)
 before the idle change and 13-15% after it. On a busy host the test system
 used up to 62%. Benchmark times stayed the same.
 
+That last change was measured on a copy of the system, one benchmark run
+before it and two after. The PL/SQL loop took 29% less time, and the other
+tests 5-26% less. On the system in daily use the PL/SQL loop also got
+faster, but short SQL statements showed no clear gain.
+
 Upstream against the first version, on an older Intel Xeon host from 2013:
 
 | Test | Upstream build with the disk fix | First version |
@@ -125,9 +132,9 @@ The database was created on this setup (catalog and catproc VALID, no
 invalid objects), and the data survived database and system restarts with
 no errors in the Oracle alert log. In the JIT's check mode
 (`-DCMAKE_CXX_FLAGS=-DJIT_VERIFY`), the current version booted Tru64 and
-ran the whole Oracle benchmark: about 11.3 billion compiled-block runs were
-compared against the interpreter with no mismatches. Check mode leaves out
-a few direct memory shortcuts, so the normal build was tested separately,
-just before the idle change, which does not touch disk or memory access:
-three parallel copies of a 400 MB data file were identical after a reboot,
-and Oracle's `dbv` found no corrupt blocks in the data files.
+ran the whole Oracle benchmark: about 20 billion compiled-block runs per
+CPU were compared against the interpreter with no mismatches. Check mode
+leaves out the direct memory shortcuts, so the normal build was tested
+separately: three parallel copies of a 400 MB data file were identical
+after a reboot, and Oracle's `dbv` found no corrupt blocks in the system, undo
+and user data files.
