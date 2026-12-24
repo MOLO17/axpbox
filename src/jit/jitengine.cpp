@@ -223,6 +223,12 @@ static bool host_has_popcnt() {
   return ok;
 }
 
+static bool host_has_bmi() {
+  static const bool ok = asmjit::CpuInfo::host().features().x86().has_bmi() &&
+                         asmjit::CpuInfo::host().features().x86().has_bmi2();
+  return ok;
+}
+
 // Safe = goto-free, register-only operate-format ops (no trap, memory, or
 // branch). pal_block enables PALmode-only ops (HW_MFPR): outside PALmode they'd
 // OPCDEC, so only compile them when the block is PALmode (the dispatcher keys
@@ -1356,10 +1362,166 @@ static uint32_t regprof_mask(const uint32_t *w, uint32_t n) {
 }
 #endif
 
-// The 3 guest GPRs kept live in the callee-saved pins r12/r13/r15.
-// compile_block uses the global hot set (RA/a0/PV); compile_trace can override
-// with the trace's own hot regs (the M2 regalloc spike).
-static const int kGlobalPins[3] = {26, 16, 27};
+// Guest GPR kept live in r13 across blocks, besides SP in r14.
+static const int kGlobalPin = 16;
+// Host registers for RegAlloc::run[]: callee-saved, so helpers keep them.
+static const asmjit::x86::Gp kRunHost[2] = {asmjit::x86::r12,
+                                            asmjit::x86::r15};
+
+// Registers an instruction reads and writes, for choosing which values are
+// worth a copy in a host register. A wrong answer costs time only.
+static void gpr_use(uint32_t ins, uint32_t &rd, uint32_t &wr, bool &calls) {
+  const uint32_t ra = 1u << ((ins >> 21) & 31), rb = 1u << ((ins >> 16) & 31),
+                 rc = 1u << (ins & 31), op = ins >> 26;
+  rd = wr = 0;
+  calls = false;
+  if (op == 0x08 || op == 0x09 || (op >= 0x0a && op <= 0x0c) || op == 0x28 ||
+      op == 0x29) { // LDA, loads
+    rd = rb;
+    wr = ra;
+  } else if ((op >= 0x0d && op <= 0x0f) || op == 0x2c || op == 0x2d) {
+    rd = ra | rb; // stores
+  } else if (op >= 0x10 && op <= 0x13) {
+    rd = ra | ((ins & 0x1000) ? 0 : rb);
+    wr = rc;
+    const uint32_t f = (ins >> 5) & 0x7f;
+    if (op == 0x11 && (f == 0x14 || f == 0x16 || f == 0x24 || f == 0x26 ||
+                       f == 0x44 || f == 0x46 || f == 0x64 || f == 0x66))
+      rd |= rc; // CMOV keeps the old value
+  } else if (op == 0x1c) {
+    rd = (ins & 0x1000) ? 0 : rb;
+    wr = rc;
+    calls = ((ins >> 5) & 0x7f) >= 0x70; // FTOI
+  } else if (op == 0x1a) { // jumps
+    rd = rb;
+    wr = ra;
+  } else if (op == 0x30 || op == 0x34) {
+    wr = ra;
+  } else if (op >= 0x38) {
+    rd = ra;
+  } else if (op == 0x23 || op == 0x27) { // LDT, STT
+    rd = rb;
+  } else if (op == 0x18) {
+    calls = (ins & 0xffff) >= 0xc000;
+  } else if (op == 0x16 || op == 0x17 || (op >= 0x31 && op <= 0x37)) {
+    // floating point: no integer registers
+  } else {
+    calls = true;
+  }
+  rd &= 0x7fffffff;
+  wr &= 0x7fffffff;
+}
+
+uint32_t CJitEngine::RegAlloc::next_read(int r, uint32_t from) const {
+  if (!words)
+    return kNever;
+  for (uint32_t j = from; j < n_words; ++j) {
+    uint32_t rd, wr;
+    bool calls;
+    gpr_use(words[j], rd, wr, calls);
+    if (rd >> r & 1)
+      return j;
+    if ((wr >> r & 1) || calls)
+      return kNever;
+  }
+  return kNever;
+}
+
+// Is there another inline memory access through r before r changes?
+bool CJitEngine::RegAlloc::base_used_again(int r, uint32_t from) const {
+  if (!words)
+    return false;
+  for (uint32_t j = from; j < n_words; ++j) {
+    uint32_t rd, wr;
+    bool calls;
+    gpr_use(words[j], rd, wr, calls);
+    const uint32_t op = words[j] >> 26;
+    if ((int)(words[j] >> 16 & 31) == r &&
+        ((op >= 0x0a && op <= 0x0f) || op == 0x23 || op == 0x27 ||
+         op == 0x28 || op == 0x29 || op == 0x2c || op == 0x2d))
+      return true;
+    if (wr >> r & 1)
+      return false;
+  }
+  return false;
+}
+
+// Later loads (or stores) through SP that the check made for one at `disp` can
+// cover: how many, and the bytes [lo, hi) they and it touch.
+int CJitEngine::RegAlloc::stack_run(uint32_t from, bool write, int disp,
+                                    int size, int *lo, int *hi) const {
+  int n = 0;
+  *lo = disp;
+  *hi = disp + size;
+  for (uint32_t j = from; words && j < n_words; ++j) {
+    const uint32_t w = words[j], op = w >> 26;
+    int sz = 0;
+    if (write)
+      sz = (op == 0x2d || op == 0x27) ? 8 : op == 0x2c ? 4 : op == 0x0d ? 2
+           : op == 0x0e               ? 1
+                                      : 0;
+    else if ((w >> 21 & 31) != 31)
+      sz = (op == 0x29 || op == 0x23) ? 8 : op == 0x28 ? 4 : op == 0x0c ? 2
+           : op == 0x0a               ? 1
+                                      : 0;
+    const int d = (int)(int16_t)(w & 0xffff);
+    if (sz && (w >> 16 & 31) == 30 && sz <= size && (d - disp) % sz == 0) {
+      ++n;
+      *lo = std::min(*lo, d);
+      *hi = std::max(*hi, d + sz);
+    }
+    uint32_t rd, wr;
+    bool calls;
+    gpr_use(w, rd, wr, calls);
+    if ((wr >> 30 & 1) || calls)
+      break;
+  }
+  return n;
+}
+
+// Give r a host register if it is read at or after `from`, taking one whose
+// value is needed later than r's, or not at all. Op i is being emitted, so
+// copies it still reads count as needed now. The caller fills the register.
+int CJitEngine::RegAlloc::make_copy(int r, uint32_t i, uint32_t from) {
+#ifdef _WIN32
+  static const uint8_t pool[] = {8, 9}; // r8, r9 (rsi and rdi are pins)
+#else
+  static const uint8_t pool[] = {6, 7, 8, 9}; // rsi, rdi, r8, r9
+#endif
+  if (r == 31 || host[r] >= 0)
+    return -1;
+  const int old = copy[r];
+  copy[r] = -1;
+  const uint32_t mine = next_read(r, from);
+  if (mine == kNever)
+    return -1;
+  if (old >= 0)
+    return copy[r] = old;
+  int best = -1, owner = -1;
+  uint32_t best_next = mine;
+  for (uint8_t h : pool) {
+    int o = -1;
+    for (int g = 0; g < 32; ++g)
+      if (copy[g] == h)
+        o = g;
+    if (o < 0) {
+      best = h;
+      owner = -1;
+      break;
+    }
+    const uint32_t n = next_read(o, i);
+    if (n > best_next) {
+      best = h;
+      owner = o;
+      best_next = n;
+    }
+  }
+  if (best < 0)
+    return -1;
+  if (owner >= 0)
+    copy[owner] = -1;
+  return copy[r] = best;
+}
 
 void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
                          const HelperSet &hs, bool pal_block, JitBlock *b,
@@ -1400,20 +1562,55 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
   // Data page cache probe. In: RDX = va (preserved). Out: R11 = host - va, so
   // the access is [r11 + rdx]. Clobbers R10. One compare covers page, mode,
   // ASN, alignment, DRAM-backed and still valid.
-  auto emit_probe = [&](const Label &slow, bool write, int amask) {
+  // Accesses through the same base register mostly stay on one page, the stack
+  // above all, so look in the row the last one used before computing it: that
+  // also lets the CPU start the access before the address is known.
+  auto emit_probe = [&](const Label &slow, bool write, int amask, int base) {
     const uint32_t row = (write ? m_off.dpc_write_row : 0) +
                          (m_compile_cm ? m_off.dpc_user : 0);
-    a.mov(x86::r11, x86::rdx);
-    a.shr(x86::r11, imm(m_off.dpc_fold));
-    a.xor_(x86::r11, x86::rdx);
-    a.shr(x86::r11, imm(13 - 6));
-    a.and_(x86::r11d, imm((int)(m_off.dpc_mask << 6)));
+    const auto last = x86::dword_ptr(x86::rbp, m_off.dpc_row + 4 * base);
+    const auto tag =
+        x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_jit_tag);
+    auto find_row = [&]() {
+      if (host_has_bmi()) {
+        a.rorx(x86::r11, x86::rdx, imm(m_off.dpc_fold));
+      } else {
+        a.mov(x86::r11, x86::rdx);
+        a.shr(x86::r11, imm(m_off.dpc_fold));
+      }
+      a.xor_(x86::r11, x86::rdx);
+      a.shr(x86::r11, imm(13 - 6));
+      a.and_(x86::r11d, imm((int)(m_off.dpc_mask << 6)));
+    };
+    const bool guess =
+        base != 31 && (base == 30 || (regalloc.row_ok >> base & 1));
+    if (!guess)
+      find_row();
     a.mov(x86::r10, x86::rdx);
     a.and_(x86::r10, imm(-0x2000 | amask));
     a.or_(x86::r10, x86::qword_ptr(x86::rbp, m_off.jit_ctx));
-    a.cmp(x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_jit_tag),
-          x86::r10);
-    a.jne(slow);
+    if (guess) {
+      Label other = a.new_label(), found = a.new_label();
+      a.mov(x86::r11d, last);
+      a.cmp(tag, x86::r10);
+      a.jne(other);
+      to_cold();
+      a.bind(other);
+      find_row();
+      a.cmp(tag, x86::r10);
+      a.jne(slow);
+      a.mov(last, x86::r11d);
+      a.jmp(found);
+      to_hot();
+      a.bind(found);
+    } else {
+      a.cmp(tag, x86::r10);
+      a.jne(slow);
+      if (base != 31 && regalloc.base_used_again(base, i + 1)) {
+        a.mov(last, x86::r11d);
+        regalloc.row_ok |= 1u << base;
+      }
+    }
     a.mov(x86::r11,
           x86::qword_ptr(x86::rbp, x86::r11, 0, row + m_off.dpc_jit_addend));
   };
@@ -1468,28 +1665,152 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // varies per site: 0, a displacement, or skip). mov_to_reg writes the slot
     // for any non-pinned r (R31 included, matching the old unconditional stores
     // -- nothing reads r[31] back).
-    auto mov_from_reg = [&](const x86::Gp &dst, int r) { // dst is 64-bit
+    // From the pin or memory, never a copy: for helper arguments and slow
+    // paths, where the copies may be overwritten already.
+    auto mov_from_home = [&](const x86::Gp &dst, int r) {
       int p = pin_id(r);
       if (p >= 0)
         a.mov(dst, x86::gpq((uint32_t)p));
       else
         a.mov(dst, reg(r));
     };
-    auto mov_from_reg32 = [&](const x86::Gp &dst, int r) { // dst is 32-bit
-      int p = pin_id(r);
-      if (p >= 0)
-        a.mov(dst, x86::gpd((uint32_t)p));
-      else
-        a.mov(dst, reg32(r));
-    };
-    auto mov_to_reg = [&](int r, const x86::Gp &src) { // src is 64-bit
+    auto mov_to_home = [&](int r, const x86::Gp &src) {
       int p = pin_id(r);
       if (p >= 0)
         a.mov(x86::gpq((uint32_t)p), src);
       else
         a.mov(reg(r), src);
-      if (src.id() == x86::rax.id() && r != 31)
+    };
+    // Host register holding r[r], loading it if it is needed again; or -1.
+    auto in_host = [&](int r) -> int {
+      int p = regalloc.value_of(r);
+      if (p < 0 && (p = regalloc.make_copy(r, i, i + 1)) >= 0)
+        a.mov(x86::gpq((uint32_t)p), reg(r));
+      return p;
+    };
+    auto mov_from_reg = [&](const x86::Gp &dst, int r) { // dst is 64-bit
+      int p = in_host(r);
+      if (p >= 0)
+        a.mov(dst, x86::gpq((uint32_t)p));
+      else
+        a.mov(dst, reg(r));
+    };
+    auto mov_from_reg32 = [&](const x86::Gp &dst, int r) { // dst is 32-bit
+      int p = in_host(r);
+      if (p >= 0)
+        a.mov(dst, x86::gpd((uint32_t)p));
+      else
+        a.mov(dst, reg32(r));
+    };
+    // The next op takes r from RAX and nothing needs it after that.
+    auto forward_only = [&](int r) {
+      if (i + 1 >= regalloc.n_words)
+        return false;
+      const uint32_t w = regalloc.words[i + 1], o = w >> 26;
+      const int wa = (int)(w >> 21 & 31), wb = (int)(w >> 16 & 31);
+      const bool lit1 = (w & 0x1000) != 0;
+      const bool alu = o >= 0x10 && o <= 0x13;
+      const bool load = (o >= 0x0a && o <= 0x0c) || o == 0x28 || o == 0x29 ||
+                        o == 0x23;
+      const bool store =
+          (o >= 0x0d && o <= 0x0f) || o == 0x2c || o == 0x2d || o == 0x27;
+      if (!((alu && wa == r && (lit1 || wb != r)) || (load && wb == r) ||
+            (store && (wb == r || wa == r)) || (o >= 0x38 && wa == r)))
+        return false;
+      const uint32_t f = (w >> 5) & 0x7f;
+      const bool cmov = o == 0x11 && f != 0x08 && f != 0x28 && f != 0x48 &&
+                        (f & 0x0f) != 0; // reads its destination too
+      if (alu && (int)(w & 31) == r)
+        return !cmov;
+      return (load && wa == r) ||
+             regalloc.next_read(r, i + 2) == RegAlloc::kNever;
+    };
+    // r's new value is in RAX, and the next op replaces it without being able
+    // to leave the block first: r[r] need not be written.
+    auto dead_home = [&](int r) {
+      if (!forward_only(r))
+        return false;
+      const uint32_t w = regalloc.words[i + 1], o = w >> 26,
+                     f = (w >> 5) & 0x7f;
+      if ((int)(w & 31) != r)
+        return false;
+      return o == 0x12 || (o == 0x11 && f < 0x60) ||
+             (o == 0x10 && f != 0x40 && f != 0x49 && f != 0x60 && f != 0x69);
+    };
+    auto written = [&](int r) { // r[r] changes: forget what depended on it
+      regalloc.row_ok &= ~(1u << r);
+      if (r == 30)
+        regalloc.run[0].on = regalloc.run[1].on = false;
+    };
+    // Register to compute a new r[r] in: its pin, a copy, or RAX. May be the
+    // register of a source of this op. Emits nothing.
+    auto new_value = [&](int r) -> x86::Gp {
+      written(r);
+      if (pin_id(r) >= 0)
+        return x86::gpq((uint32_t)pin_id(r));
+      if (forward_only(r)) {
+        regalloc.copy[r] = -1;
+        return x86::rax;
+      }
+      const int p = regalloc.make_copy(r, i + 1, i + 1);
+      return p >= 0 ? x86::gpq((uint32_t)p) : x86::rax;
+    };
+    // The value is in d = new_value(r): write r[r]. RAX still holds what it
+    // did before this op unless d is RAX.
+    auto finish = [&](int r, const x86::Gp &d) {
+      const bool in_rax = d.id() == x86::rax.id();
+      if (pin_id(r) < 0 && !(in_rax && dead_home(r)))
+        a.mov(reg(r), d);
+      regalloc.rax_holds = in_rax ? r : prev_rax == r ? -1 : prev_rax;
+    };
+    auto src_host = [&](int r) -> int { // host register of a source, or -1
+      return r == 31 ? -1 : prev_rax == r ? (int)x86::rax.id() : in_host(r);
+    };
+    auto src_reg = [&](int r, const x86::Gp &tmp) -> x86::Gp {
+      if (r == 31) {
+        a.xor_(tmp.r32(), tmp.r32());
+        return tmp;
+      }
+      const int p = src_host(r);
+      if (p >= 0)
+        return x86::gpq((uint32_t)p);
+      a.mov(tmp, reg(r));
+      return tmp;
+    };
+    auto mov_to_reg = [&](int r, const x86::Gp &src) { // src is 64-bit
+      mov_to_home(r, src);
+      written(r);
+      regalloc.copy[r] = -1;
+      const bool in_rax = src.id() == x86::rax.id() && r != 31;
+      if (pin_id(r) < 0 && regalloc.words && !(in_rax && forward_only(r))) {
+        const int p = regalloc.make_copy(r, i + 1, i + 1);
+        if (p >= 0)
+          a.mov(x86::gpq((uint32_t)p), src);
+      }
+      if (in_rax)
         regalloc.rax_holds = r; // rax now mirrors r[r]; forward it
+    };
+    // dst = r[Rb] + d
+    auto mov_reg_plus = [&](const x86::Gp &dst, int r, int64_t d) {
+      if (r == 31) {
+        a.mov(dst, imm(d));
+        return;
+      }
+      const int p = src_host(r);
+      if (p < 0) {
+        a.mov(dst, reg(r));
+        if (d)
+          a.add(dst, imm(d));
+      } else if (d)
+        a.lea(dst, x86::qword_ptr(x86::gpq((uint32_t)p), (int32_t)d));
+      else if (dst.id() != (uint32_t)p)
+        a.mov(dst, x86::gpq((uint32_t)p));
+    };
+    // After a helper call on a slow path: refill the copies the fast path has.
+    auto reload_copies = [&](const RegAlloc &fast) {
+      for (int r = 0; r < 31; ++r)
+        if (fast.copy[r] >= 0)
+          a.mov(x86::gpq((uint32_t)fast.copy[r]), reg(r));
     };
     auto op1_rax = [&]() {
       if (ra != 31 && prev_rax == ra)
@@ -1516,7 +1837,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         return imm(lit);
       if (rb == 31)
         return imm(0);
-      int p = pin_id(rb);
+      int p = in_host(rb);
       if (p >= 0)
         return x86::gpq((uint32_t)p);
       return reg(rb);
@@ -1552,13 +1873,13 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
           a.mov(aq(k), x86::rbp);
           break; // cpu
         case JA_GP:
-          mov_from_reg(aq(k), (int)s.v);
+          mov_from_home(aq(k), (int)s.v);
           break; // r[v]
         case JA_GPZ:
           if (s.v == 31)
             a.xor_(ad(k), ad(k)); // r[v], or 0 if R31
           else
-            mov_from_reg(aq(k), (int)s.v);
+            mov_from_home(aq(k), (int)s.v);
           break;
         case JA_VA:
           if (aq(k).id() != x86::rdx.id())
@@ -1592,6 +1913,86 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       }
       a.mov(x86::rax, imm((uint64_t)fn));
       a.call(x86::rax);
+      regalloc.drop_copies(); // they live in caller-saved registers
+      regalloc.fp_ready = false;
+      regalloc.run[0].on = regalloc.run[1].on = false;
+    };
+
+    auto with_size = [](x86::Mem m, uint32_t n) {
+      m.set_size(n);
+      return m;
+    };
+    // Inline memory access, page cache permitting. access(m) emits it for host
+    // address m, slow_path() the helper call for the va in RDX, which leaves
+    // the block or falls through. Clobbers R10, R11 and RDX.
+    // A run of accesses through SP is checked once, by its first one.
+    auto inline_access = [&](bool write, int size, bool quad_align, int disp,
+                             auto &&access, auto &&slow_path) {
+      Label slow = a.new_label(), back = a.new_label();
+      RegAlloc::Run &run = regalloc.run[write];
+      const x86::Gp host = kRunHost[write];
+      const auto at = x86::qword_ptr(x86::r11, x86::rdx);
+      const bool sp = rb == 30 && !quad_align;
+      if (sp && run.on && size <= run.size && (disp - run.disp) % size == 0 &&
+          disp >= run.lo && disp + size <= run.hi) {
+        Label far = a.new_label();
+        a.test(host, host);
+        a.jz(far);
+        access(x86::qword_ptr(
+            host, x86::gpq((uint32_t)regalloc.host_of(30)), 0, disp));
+        const RegAlloc fast = regalloc;
+        to_cold();
+        a.bind(far); // the run crosses a page: check this one by itself
+        a.lea(x86::rdx, x86::qword_ptr(
+                            x86::gpq((uint32_t)regalloc.host_of(30)), disp));
+        emit_probe(slow, write, size - 1, 31);
+        access(at);
+        a.jmp(back);
+        a.bind(slow);
+        slow_path();
+        reload_copies(fast);
+        a.jmp(back);
+        to_hot();
+        a.bind(back);
+        regalloc = fast;
+        return;
+      }
+      mov_reg_plus(x86::rdx, rb, disp);
+      if (quad_align)
+        a.and_(x86::rdx, imm(~(uint64_t)7));
+      int lo, hi;
+      const bool lead =
+          sp && (write || ra != 30) && // not if it loads SP
+          regalloc.stack_run(i + 1, write, disp, size, &lo, &hi) >= 2 &&
+          hi - lo <= 0x1000;
+      emit_probe(slow, write, size - 1, rb);
+      access(at);
+      if (lead) {
+        Label split = a.new_label(), whole = a.new_label();
+        a.lea(x86::r10d, x86::qword_ptr(x86::rdx, lo - disp));
+        a.and_(x86::r10d, imm(0x1fff));
+        a.cmp(x86::r10d, imm(0x2000 - (hi - lo)));
+        a.mov(host, x86::r11);
+        a.ja(split);
+        to_cold();
+        a.bind(split);
+        a.xor_(host.r32(), host.r32());
+        a.jmp(whole);
+        to_hot();
+        a.bind(whole);
+        run = {true, disp, size, lo, hi};
+      }
+      const RegAlloc fast = regalloc;
+      to_cold();
+      a.bind(slow);
+      slow_path();
+      if (lead)
+        a.xor_(host.r32(), host.r32());
+      reload_copies(fast);
+      a.jmp(back);
+      to_hot();
+      a.bind(back);
+      regalloc = fast;
     };
 
     // Memory-format loads: va = regs[Rb] + disp16.
@@ -1605,15 +2006,6 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
                             : (op == OP_LDWU)                ? 16
                                                              : 8;
       const int amask = (size_bits / 8) - 1;
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // va -> RDX
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
-      if (op == OP_LDQ_U)
-        a.and_(x86::rdx, imm(~(uint64_t)7)); // LDQ_U: force 8-byte alignment
 
       // Slow path: jit_read(cpu, va, size, &out); on fault bail to `done`
       // returning i (0..i-1 committed). In JIT_VERIFY builds this is the ONLY
@@ -1640,36 +2032,50 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
           a.movzx(x86::eax, x86::word_ptr(x86::rsp, 32)); // BWX: zero-extend
         else
           a.movzx(x86::eax, x86::byte_ptr(x86::rsp, 32)); // LDBU
-        mov_to_reg(ra, x86::rax);
+        mov_to_home(ra, x86::rax);
       };
 
 #ifdef JIT_VERIFY
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
+      if (op == OP_LDQ_U)
+        a.and_(x86::rdx, imm(~(uint64_t)7)); // LDQ_U: force 8-byte alignment
+      (void)new_value(ra);
+      const RegAlloc fast = regalloc;
       emit_helper();
+      reload_copies(fast);
+      regalloc = fast;
+      regalloc.rax_holds = ra;
 #else
       // Inline fast path: page cache hit in DRAM; anything else -> helper.
-      Label slow = a.new_label();
-      Label ldone = a.new_label();
-      emit_probe(slow, false, amask);
-      const x86::Gp ldst =
-          pin_id(ra) >= 0 ? x86::gpq((uint32_t)pin_id(ra)) : x86::rax;
-      if (op == OP_LDQ || op == OP_LDQ_U)
-        a.mov(ldst, x86::qword_ptr(x86::r11, x86::rdx));
-      else if (op == OP_LDL)
-        a.movsxd(ldst, x86::dword_ptr(x86::r11, x86::rdx));
-      else if (op == OP_LDWU)
-        a.movzx(ldst.r32(), x86::word_ptr(x86::r11, x86::rdx)); // BWX: zext
-      else
-        a.movzx(ldst.r32(), x86::byte_ptr(x86::r11, x86::rdx)); // LDBU
-      if (ldst.id() == x86::rax.id())
-        mov_to_reg(ra, x86::rax);
-      const int hot_rax = regalloc.rax_holds;
-      to_cold();
-      a.bind(slow);
-      emit_helper();
-      a.jmp(ldone);
-      to_hot();
-      a.bind(ldone);
-      regalloc.rax_holds = hot_rax;
+      // The destination is chosen after the address is read (Rb may be Ra), by
+      // the first of the calls.
+      x86::Gp ldst;
+      bool chosen = false;
+      inline_access(
+          false, size_bits / 8, op == OP_LDQ_U, disp,
+          [&](const x86::Mem &m) {
+            if (!chosen)
+              ldst = new_value(ra);
+            if (op == OP_LDQ || op == OP_LDQ_U)
+              a.mov(ldst, m);
+            else if (op == OP_LDL)
+              a.movsxd(ldst, with_size(m, 4));
+            else // BWX: zero-extend
+              a.movzx(ldst.r32(), with_size(m, op == OP_LDWU ? 2 : 1));
+            if (pin_id(ra) < 0)
+              a.mov(reg(ra), ldst);
+            if (!chosen)
+              regalloc.rax_holds = ldst.id() == x86::rax.id() ? ra
+                                   : prev_rax == ra           ? -1
+                                                              : prev_rax;
+            chosen = true;
+          },
+          [&]() {
+            const int in_rax = regalloc.rax_holds;
+            emit_helper();
+            if (in_rax >= 0 && in_rax != ra)
+              mov_from_home(x86::rax, in_rax);
+          });
 #endif
       continue;
     }
@@ -1688,15 +2094,6 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
                             : (op == OP_STW)                 ? 16
                                                              : 8;
       const int amask = (size_bits / 8) - 1;
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // va -> RDX (preserved for helper)
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
-      if (op == OP_STQ_U)
-        a.and_(x86::rdx, imm(~(uint64_t)7)); // STQ_U: force 8-byte alignment
 
       auto emit_helper = [&]() {
         emit_call(write_helper,
@@ -1716,36 +2113,34 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       };
 
 #ifdef JIT_VERIFY
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX (preserved for helper)
+      if (op == OP_STQ_U)
+        a.and_(x86::rdx, imm(~(uint64_t)7)); // STQ_U: force 8-byte alignment
+      const RegAlloc fast = regalloc;
       emit_helper();
+      reload_copies(fast);
+      regalloc = fast;
 #else
       // Inline fast path: write-cache hit in DRAM; anything else -> helper.
-      Label slow = a.new_label();
-      Label sdone = a.new_label();
-      emit_probe(slow, true, amask);
-      x86::Gp val = x86::r9; // value (R31 == 0)
-      if (ra == 31)
-        a.xor_(x86::r9d, x86::r9d);
-      else if (pin_id(ra) >= 0)
-        val = x86::gpq((uint32_t)pin_id(ra));
-      else
-        a.mov(x86::r9, reg(ra));
-      if (op == OP_STQ || op == OP_STQ_U)
-        a.mov(x86::qword_ptr(x86::r11, x86::rdx), val);
-      else if (op == OP_STL)
-        a.mov(x86::dword_ptr(x86::r11, x86::rdx), val.r32());
-      else if (op == OP_STW)
-        a.mov(x86::word_ptr(x86::r11, x86::rdx), val.r16());
-      else
-        a.mov(x86::byte_ptr(x86::r11, x86::rdx), val.r8()); // STB
-      to_cold();
-      a.bind(slow);
-      emit_helper();
-      if (prev_rax >= 0) // the hot path leaves rax alone: restore what it held
-        mov_from_reg(x86::rax, prev_rax);
-      a.jmp(sdone);
-      to_hot();
-      a.bind(sdone);
+      const x86::Gp val = src_reg(ra, x86::rcx); // value (R31 == 0)
       regalloc.rax_holds = prev_rax;
+      inline_access(
+          true, size_bits / 8, op == OP_STQ_U, disp,
+          [&](const x86::Mem &m) {
+            if (size_bits == 64)
+              a.mov(m, val);
+            else if (size_bits == 32)
+              a.mov(with_size(m, 4), val.r32());
+            else if (size_bits == 16)
+              a.mov(with_size(m, 2), val.r16());
+            else
+              a.mov(with_size(m, 1), val.r8()); // STB
+          },
+          [&]() {
+            emit_helper();
+            if (prev_rax >= 0)
+              mov_from_home(x86::rax, prev_rax);
+          });
 #endif
       continue;
     }
@@ -1777,14 +2172,6 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       if (isload && fa == 31)
         continue; // LDT/LDS f31: interp skips the read (NOP)
 
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // va -> RDX (preserved for helper)
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
-
       auto emit_helper = [&]() {
         emit_call(isload ? fp_read_helper : fp_write_helper,
                   {{JA_CPU, 0},
@@ -1802,35 +2189,49 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       };
 
 #ifdef JIT_VERIFY
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
       emit_helper();
 #else
       if (!israw) {
+        mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
         emit_helper();
         continue;
       } // LDS/STS: ieee conversion only via the helper
 
       // Inline fast path for LDT/STT: FPSTART (fpen gate + exc_sum=0), then the
-      // data-cache hit. misalign / cache miss / MMIO / fpen==0 fall to the
-      // helper. R11 = slot byte offset; RAX/R10/R9 scratch.
-      Label slow = a.new_label();
-      Label fdone = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(slow); // fpen==0 -> FEN trap
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0)); // exc_sum = 0
-      emit_probe(slow, !isload, 7);
-      if (isload) { // LDT: f[fa] = MEM
-        a.mov(x86::rax, x86::qword_ptr(x86::r11, x86::rdx));
-        a.mov(x86::qword_ptr(x86::rbp, m_off.f_base + fa * 8), x86::rax);
-      } else { // STT: MEM = f[fa]
-        a.mov(x86::r9, x86::qword_ptr(x86::rbp, m_off.f_base + fa * 8));
-        a.mov(x86::qword_ptr(x86::r11, x86::rdx), x86::r9);
+      // data-cache hit. misalign / cache miss / MMIO fall to the helper.
+      const auto freg = x86::qword_ptr(x86::rbp, m_off.f_base + fa * 8);
+      if (!regalloc.fp_ready) {
+        Label off = a.new_label();
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(off); // FEN trap: the interpreter's business
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        to_cold();
+        a.bind(off);
+        set_pc(b->tag + 4 * (uint64_t)i);
+        a.mov(x86::eax, imm(i));
+        a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
+        a.jmp(done);
+        to_hot();
+        regalloc.fp_ready = true;
       }
-      to_cold();
-      a.bind(slow);
-      emit_helper();
-      a.jmp(fdone);
-      to_hot();
-      a.bind(fdone);
+      if (!isload)
+        a.mov(x86::rcx, freg);
+      regalloc.rax_holds = prev_rax;
+      inline_access(
+          !isload, 8, false, disp,
+          [&](const x86::Mem &m) {
+            if (isload) { // LDT: f[fa] = MEM
+              a.mov(x86::rcx, m);
+              a.mov(freg, x86::rcx);
+            } else // STT: MEM = f[fa]
+              a.mov(m, x86::rcx);
+          },
+          [&]() {
+            emit_helper();
+            if (prev_rax >= 0)
+              mov_from_home(x86::rax, prev_rax);
+          });
 #endif
       continue;
     }
@@ -1842,13 +2243,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (op == OP_STL_C || op == OP_STQ_C) {
       const int disp = (int)(int16_t)(ins & 0xFFFF);
       const int size_bits = (op == OP_STQ_C) ? 64 : 32;
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // va -> RDX
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
       emit_call(stc_helper,
                 {{JA_CPU, 0},
                  {JA_VA, 0},
@@ -1944,13 +2339,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (op == OP_LDL_L || op == OP_LDQ_L) {
       const int disp = (int)(int16_t)(ins & 0xFFFF);
       const int size_bits = (op == OP_LDQ_L) ? 64 : 32;
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // va -> RDX
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
       emit_call(read_locked_helper,
                 {{JA_CPU, 0},
                  {JA_VA, 0},
@@ -2006,13 +2395,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       const int disp =
           (int)((int32_t)(ins << 20) >> 20); // sign-extend 12-bit displacement
       const int size_bits = (op == OP_HW_STQ) ? 64 : 32;
-      if (rb == 31)
-        a.mov(x86::rdx, imm(disp)); // phys addr -> RDX
-      else {
-        mov_from_reg(x86::rdx, rb);
-        if (disp)
-          a.add(x86::rdx, imm(disp));
-      }
+      mov_reg_plus(x86::rdx, rb, disp); // va -> RDX
       emit_call(
           hw_st_helper,
           {{JA_CPU, 0},
@@ -2038,14 +2421,19 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       int64_t d = (int64_t)(int16_t)(ins & 0xFFFF);
       if (op == OP_LDAH)
         d <<= 16;
+      const int p = src_host(rb);
+      const x86::Gp v = new_value(ra);
       if (rb == 31)
-        a.mov(x86::rax, imm(d));
-      else {
-        mov_from_reg(x86::rax, rb);
+        a.mov(v, imm(d));
+      else if (p < 0) {
+        a.mov(v, reg(rb));
         if (d)
-          a.add(x86::rax, imm(d));
-      }
-      mov_to_reg(ra, x86::rax);
+          a.add(v, imm(d));
+      } else if (d)
+        a.lea(v, x86::qword_ptr(x86::gpq((uint32_t)p), (int32_t)d));
+      else if (v.id() != (uint32_t)p)
+        a.mov(v, x86::gpq((uint32_t)p));
+      finish(ra, v);
       continue;
     }
 
@@ -2139,10 +2527,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       const bool dyn = (((ins >> 11) & 3) ==
                         3); // /D: rounding is FPCR<59:58>, checked at runtime
       Label bail = a.new_label(), fdone = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen),
-            imm(0)); // FPSTART: FP disabled -> FEN trap (interp)
-      a.je(bail);
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       if (dyn) { // dynamic rounding: only nearest is SSE's default
         a.mov(x86::rax, x86::qword_ptr(x86::rbp, m_off.fpcr));
         a.shr(x86::rax, imm(58));
@@ -2210,9 +2600,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         a.jnz(bail); // exp == 0, mantissa != 0 -> denormal
         a.bind(ok);
       };
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART: FP disabled -> FEN trap
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.bt(x86::qword_ptr(x86::rbp, m_off.fpcr), imm(56));
       a.jnc(bail); // INE clear -> first inexact traps
       if (dyn) {   // dynamic rounding: SSE gives nearest
@@ -2282,9 +2675,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         a.jnz(bail); // mantissa != 0 -> denormal or NaN -> bail
         a.bind(ok);  // mantissa == 0 -> zero or Inf -> compare inline
       };
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.movq(
           x86::xmm0,
           x86::qword_ptr(x86::rbp, m_off.f_base + 8u * (uint32_t)ra)); // f[Fa]
@@ -2367,9 +2763,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // interpreter. No rounding or inexact.
     if (op == OP_CVTST) {
       Label bail = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.movq(
           x86::xmm0,
           x86::qword_ptr(x86::rbp, m_off.f_base + 8u * (uint32_t)rb)); // f[Fb]
@@ -2392,9 +2791,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (op == OP_CVTTS) {
       const bool dyn = (((ins >> 11) & 3) == 3);
       Label bail = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.bt(x86::qword_ptr(x86::rbp, m_off.fpcr), imm(56));
       a.jnc(bail); // INE clear -> first inexact traps
       if (dyn)
@@ -2426,9 +2828,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       const bool chop = (((ins >> 11) & 3) == 0);
       const bool dyn = (((ins >> 11) & 3) == 3);
       Label bail = a.new_label(), cont = a.new_label(), exact = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       if (dyn)
         fp_dyn_bail(bail);
       a.movq(x86::xmm0,
@@ -2467,9 +2872,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (op == OP_SQRTT || op == OP_SQRTS) {
       const bool dyn = (((ins >> 11) & 3) == 3);
       Label bail = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.bt(x86::qword_ptr(x86::rbp, m_off.fpcr), imm(56));
       a.jnc(bail); // INE clear -> first inexact traps
       if (dyn)
@@ -2508,9 +2916,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (op == OP_ADDS || op == OP_SUBS || op == OP_MULS || op == OP_DIVS) {
       const bool dyn = (((ins >> 11) & 3) == 3);
       Label bail = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
-      a.je(bail); // FPSTART
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       a.bt(x86::qword_ptr(x86::rbp, m_off.fpcr), imm(56));
       a.jnc(bail); // INE clear -> first inexact traps
       if (dyn)
@@ -2740,10 +3151,12 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       const uint64_t fall = b->tag + 4 * (uint64_t)(i + 1);
       const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
       Label bail = a.new_label(), cont = a.new_label();
-      a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen),
-            imm(0)); // FPSTART: FP disabled -> FEN trap (interp)
-      a.je(bail);
-      a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+      if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
+        a.cmp(x86::byte_ptr(x86::rbp, m_off.fpen), imm(0));
+        a.je(bail);
+        a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
+        regalloc.fp_ready = true;
+      }
       if (ra == 31)
         a.xor_(x86::eax, x86::eax); // f[31] = 0 -> s = 0
       else {
@@ -2846,50 +3259,364 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       continue;
     }
 
-    // INTL conditional moves (CMOVxx): Rc = cond(Ra) ? op2 : Rc. Same condition
-    // tests as the matching branches; op2 (Rb or literal) moves into Rc only
-    // when the condition holds, so the current Rc is read and kept otherwise.
-    // R31 dest discards the result.
-    if (op == OP_CMOV) {
-      if (rc == 31)
-        continue;
-      const uint32_t f = (ins >> 5) & 0x7f;
-      op1_rax(); // rax = Ra (condition operand)
-      op2_rcx(); // rcx = op2 (Rb or literal -- the moved value)
-      mov_from_reg(x86::r10,
-                   rc); // r10 = current Rc (kept when the condition fails)
-      if (f == 0x14 || f == 0x16)
-        a.test(x86::rax, imm(1)); // CMOVLBS/LBC: test the low bit
-      else
-        a.test(x86::rax, x86::rax); // others: test the full value
-      switch (f) {
-      case 0x24:
-        a.cmovz(x86::r10, x86::rcx);
-        break; // CMOVEQ  (Ra == 0)
-      case 0x26:
-        a.cmovnz(x86::r10, x86::rcx);
-        break; // CMOVNE  (Ra != 0)
-      case 0x44:
-        a.cmovs(x86::r10, x86::rcx);
-        break; // CMOVLT  (Ra <  0)
-      case 0x46:
-        a.cmovns(x86::r10, x86::rcx);
-        break; // CMOVGE  (Ra >= 0)
-      case 0x64:
-        a.cmovle(x86::r10, x86::rcx);
-        break; // CMOVLE  (Ra <= 0)
-      case 0x66:
-        a.cmovg(x86::r10, x86::rcx);
-        break; // CMOVGT  (Ra >  0)
-      case 0x14:
-        a.cmovnz(x86::r10, x86::rcx);
-        break; // CMOVLBS (Ra & 1)
-      case 0x16:
-        a.cmovz(x86::r10, x86::rcx);
-        break; // CMOVLBC (!(Ra & 1))
-      }
-      mov_to_reg(rc, x86::r10);
+    // Integer operates, computed in the destination's own register. RAX is not
+    // touched unless it is the destination.
+    if (ins >> 26 >= 0x10 && ins >> 26 <= 0x13 && rc == 31 &&
+        !(op >= OP_ADDL_V && op <= OP_MULQ_V))
       continue;
+    {
+      const bool con = islit || rb == 31; // second operand known now
+      const int64_t k = islit ? (int64_t)lit : 0;
+      const bool bmi = host_has_bmi();
+      auto move = [&](const x86::Gp &d, const x86::Gp &v) {
+        if (d.id() != v.id())
+          a.mov(d, v);
+      };
+      auto low_bytes = [&](const x86::Gp &d, const x86::Gp &v, int size) {
+        if (size == 0)
+          a.movzx(d.r32(), v.r8());
+        else if (size == 1)
+          a.movzx(d.r32(), v.r16());
+        else if (size == 2)
+          a.mov(d.r32(), v.r32()); // zero-extends, also when d is v
+        else
+          move(d, v);
+      };
+      bool handled = true;
+      switch (op) {
+      case OP_ADDQ:
+      case OP_S4ADDQ:
+      case OP_S8ADDQ:
+      case OP_SUBQ:
+      case OP_S4SUBQ:
+      case OP_S8SUBQ: {
+        const bool sub =
+            op == OP_SUBQ || op == OP_S4SUBQ || op == OP_S8SUBQ;
+        const int sh = (op == OP_S4ADDQ || op == OP_S4SUBQ)   ? 2
+                       : (op == OP_S8ADDQ || op == OP_S8SUBQ) ? 3
+                                                              : 0;
+        x86::Gp x = src_reg(ra, x86::r10);
+        if (con) {
+          const x86::Gp d = new_value(rc);
+          const int32_t n = (int32_t)(sub ? -k : k);
+          if (!sh && n)
+            a.lea(d, x86::qword_ptr(x, n));
+          else {
+            move(d, x);
+            if (sh)
+              a.shl(d, imm(sh));
+            if (n)
+              a.add(d, imm(n));
+          }
+          finish(rc, d);
+          break;
+        }
+        const x86::Gp y = src_reg(rb, x86::r11);
+        if (!sub) {
+          const x86::Gp d = new_value(rc);
+          a.lea(d, x86::qword_ptr(y, x, sh));
+          finish(rc, d);
+          break;
+        }
+        if (sh) {
+          move(x86::r10, x);
+          a.shl(x86::r10, imm(sh));
+          x = x86::r10;
+        }
+        const x86::Gp d = new_value(rc);
+        if (d.id() == y.id() && d.id() != x.id()) {
+          move(x86::r10, x);
+          a.sub(x86::r10, y);
+          a.mov(d, x86::r10);
+        } else {
+          move(d, x);
+          a.sub(d, y);
+        }
+        finish(rc, d);
+        break;
+      }
+      case OP_AND:
+      case OP_BIS:
+      case OP_XOR:
+      case OP_BIC:
+      case OP_ORNOT:
+      case OP_EQV: {
+        const uint32_t id = (op == OP_AND || op == OP_BIC) ? x86::Inst::kIdAnd
+                            : (op == OP_BIS || op == OP_ORNOT)
+                                ? x86::Inst::kIdOr
+                                : x86::Inst::kIdXor;
+        const bool inv = op == OP_BIC || op == OP_ORNOT || op == OP_EQV;
+        const int64_t n = inv ? ~k : k;
+        if (ra == 31 && con) {
+          const x86::Gp d = new_value(rc);
+          a.mov(d, imm(id == x86::Inst::kIdAnd ? 0 : n));
+          finish(rc, d);
+          break;
+        }
+        if (op == OP_BIS && !con && (ra == 31 || ra == rb)) { // register move
+          const x86::Gp y = src_reg(rb, x86::r11);
+          const x86::Gp d = new_value(rc);
+          move(d, y);
+          finish(rc, d);
+          break;
+        }
+        const x86::Gp x = src_reg(ra, x86::r10);
+        if (con) {
+          const x86::Gp d = new_value(rc);
+          move(d, x);
+          if (n != (id == x86::Inst::kIdAnd ? -1 : 0))
+            a.emit(id, d, imm(n));
+          finish(rc, d);
+          break;
+        }
+        x86::Gp y = src_reg(rb, x86::r11);
+        if (op == OP_BIC && bmi) {
+          const x86::Gp d = new_value(rc);
+          a.andn(d, y, x); // ~y & x
+          finish(rc, d);
+          break;
+        }
+        if (inv) {
+          move(x86::r11, y);
+          a.not_(x86::r11);
+          y = x86::r11;
+        }
+        const x86::Gp d = new_value(rc);
+        if (d.id() == y.id())
+          a.emit(id, d, x);
+        else {
+          move(d, x);
+          a.emit(id, d, y);
+        }
+        finish(rc, d);
+        break;
+      }
+      case OP_SLL:
+      case OP_SRL:
+      case OP_SRA: {
+        if (!con && !bmi) {
+          handled = false;
+          break;
+        }
+        const x86::Gp x = src_reg(ra, x86::r10);
+        if (con) {
+          const x86::Gp d = new_value(rc);
+          move(d, x);
+          if (k & 63)
+            a.emit(op == OP_SLL   ? x86::Inst::kIdShl
+                   : op == OP_SRL ? x86::Inst::kIdShr
+                                  : x86::Inst::kIdSar,
+                   d, imm(k & 63));
+          finish(rc, d);
+          break;
+        }
+        const x86::Gp y = src_reg(rb, x86::r11);
+        const x86::Gp d = new_value(rc);
+        a.emit(op == OP_SLL   ? x86::Inst::kIdShlx
+               : op == OP_SRL ? x86::Inst::kIdShrx
+                              : x86::Inst::kIdSarx,
+               d, x, y);
+        finish(rc, d);
+        break;
+      }
+      case OP_ZAP: {
+        if (!con) {
+          handled = false;
+          break;
+        }
+        uint64_t keep = g_zapnot_mask[k & 0xff];
+        if (((ins >> 5) & 0x7f) == 0x30)
+          keep = ~keep;
+        const x86::Gp x = src_reg(ra, x86::r10);
+        const x86::Gp d = new_value(rc);
+        if (keep == 0)
+          a.xor_(d.r32(), d.r32());
+        else if (keep == 0xff || keep == 0xffff || keep == 0xffffffff ||
+                 keep == ~(uint64_t)0)
+          low_bytes(d, x,
+                    keep == 0xff         ? 0
+                    : keep == 0xffff     ? 1
+                    : keep == 0xffffffff ? 2
+                                         : 3);
+        else if ((int64_t)keep == (int64_t)(int32_t)keep) {
+          move(d, x);
+          a.and_(d, imm((int64_t)keep));
+        } else {
+          a.mov(x86::r11, imm(keep));
+          move(d, x);
+          a.and_(d, x86::r11);
+        }
+        finish(rc, d);
+        break;
+      }
+      case OP_EXTL:
+      case OP_INSL: {
+        if (!con && (!bmi || op == OP_INSL)) {
+          handled = false;
+          break;
+        }
+        const int size = (ins >> 9) & 3; // B W L Q
+        const x86::Gp x = src_reg(ra, x86::r10);
+        if (con) {
+          const int sh = 8 * (int)(k & 7);
+          const x86::Gp d = new_value(rc);
+          if (op == OP_INSL) {
+            low_bytes(d, x, size);
+            if (sh)
+              a.shl(d, imm(sh));
+          } else if (sh) {
+            move(d, x);
+            a.shr(d, imm(sh));
+            if (64 - sh > (8 << size))
+              low_bytes(d, d, size);
+          } else
+            low_bytes(d, x, size);
+          finish(rc, d);
+          break;
+        }
+        const x86::Gp y = src_reg(rb, x86::r11);
+        move(x86::r11, y);
+        a.shl(x86::r11d, imm(3)); // the shift uses bits 5:0
+        const x86::Gp d = new_value(rc);
+        a.shrx(d, x, x86::r11);
+        low_bytes(d, d, size);
+        finish(rc, d);
+        break;
+      }
+      case OP_CMPEQ:
+      case OP_CMPLT:
+      case OP_CMPLE:
+      case OP_CMPULT:
+      case OP_CMPULE: {
+        const x86::Gp x = src_reg(ra, x86::r10);
+        if (!con)
+          a.cmp(x, src_reg(rb, x86::r11));
+        else if (k)
+          a.cmp(x, imm(k));
+        else
+          a.test(x, x); // CF = OF = 0, as after a compare with zero
+        const x86::Gp d = new_value(rc);
+        a.emit(op == OP_CMPEQ    ? x86::Inst::kIdSetz
+               : op == OP_CMPLT  ? x86::Inst::kIdSetl
+               : op == OP_CMPLE  ? x86::Inst::kIdSetle
+               : op == OP_CMPULT ? x86::Inst::kIdSetb
+                                 : x86::Inst::kIdSetbe,
+               d.r8());
+        a.movzx(d.r32(), d.r8());
+        finish(rc, d);
+        break;
+      }
+      case OP_ADDL:
+      case OP_SUBL:
+      case OP_S4ADDL:
+      case OP_S8ADDL:
+      case OP_S4SUBL:
+      case OP_S8SUBL: { // 32-bit, result sign-extended
+        const bool sub =
+            op == OP_SUBL || op == OP_S4SUBL || op == OP_S8SUBL;
+        const int sh = (op == OP_S4ADDL || op == OP_S4SUBL)   ? 2
+                       : (op == OP_S8ADDL || op == OP_S8SUBL) ? 3
+                                                              : 0;
+        const x86::Gp x = src_reg(ra, x86::r10);
+        x86::Gp v = x86::r10;
+        if (con) {
+          const int32_t n = (int32_t)(sub ? -k : k);
+          if (!sh && !n)
+            v = x;
+          else if (!sh)
+            a.lea(x86::r10d, x86::qword_ptr(x, n));
+          else {
+            move(x86::r10, x);
+            a.shl(x86::r10d, imm(sh));
+            if (n)
+              a.add(x86::r10d, imm(n));
+          }
+        } else {
+          const x86::Gp y = src_reg(rb, x86::r11);
+          if (!sub)
+            a.lea(x86::r10d, x86::qword_ptr(y, x, sh));
+          else {
+            move(x86::r10, x);
+            if (sh)
+              a.shl(x86::r10d, imm(sh));
+            a.sub(x86::r10d, y.r32());
+          }
+        }
+        const x86::Gp d = new_value(rc);
+        a.movsxd(d, v.r32());
+        finish(rc, d);
+        break;
+      }
+      case OP_MULQ:
+      case OP_MULL: {
+        const x86::Gp x = src_reg(ra, x86::r10);
+        if (con)
+          a.imul(x86::r10, x, imm(k));
+        else {
+          const x86::Gp y = src_reg(rb, x86::r11);
+          move(x86::r10, x);
+          a.imul(x86::r10, y);
+        }
+        const x86::Gp d = new_value(rc);
+        if (op == OP_MULL)
+          a.movsxd(d, x86::r10d);
+        else
+          a.mov(d, x86::r10);
+        finish(rc, d);
+        break;
+      }
+      case OP_CMOV: { // Rc = cond(Ra) ? op2 : Rc
+        const uint32_t f = (ins >> 5) & 0x7f;
+        const x86::Gp x = src_reg(ra, x86::r10);
+        x86::Gp y = x86::r11;
+        if (con)
+          a.mov(x86::r11, imm(k));
+        else
+          y = src_reg(rb, x86::r11);
+        const int old = src_host(rc);
+        if (old >= 0)
+          a.mov(x86::rcx, x86::gpq((uint32_t)old));
+        else
+          a.mov(x86::rcx, reg(rc));
+        uint32_t id = 0;
+        switch (f) {
+        case 0x24: // CMOVEQ
+        case 0x16: // CMOVLBC
+          id = x86::Inst::kIdCmovz;
+          break;
+        case 0x26: // CMOVNE
+        case 0x14: // CMOVLBS
+          id = x86::Inst::kIdCmovnz;
+          break;
+        case 0x44:
+          id = x86::Inst::kIdCmovs;
+          break;
+        case 0x46:
+          id = x86::Inst::kIdCmovns;
+          break;
+        case 0x64:
+          id = x86::Inst::kIdCmovle;
+          break;
+        default: // 0x66
+          id = x86::Inst::kIdCmovnle;
+          break;
+        }
+        if (f == 0x14 || f == 0x16)
+          a.test(x.r8(), imm(1));
+        else
+          a.test(x, x);
+        a.emit(id, x86::rcx, y);
+        const x86::Gp d = new_value(rc);
+        a.mov(d, x86::rcx);
+        finish(rc, d);
+        break;
+      }
+      default:
+        handled = false;
+        break;
+      }
+      if (handled)
+        continue;
     }
 
     // INTS (0x12) byte-manipulation: extract/insert/mask/zap. Rc = a shift+mask
@@ -3424,9 +4151,9 @@ void CJitEngine::compile_block(
   a.push(x86::rbp);
   a.push(x86::r14); // callee-saved: now a pin for Alpha R30 (SP); chain count
                     // moved to [rsp+40]
-  a.push(x86::r12); // callee-saved: pin for Alpha R26 (RA)
+  a.push(x86::r12); // callee-saved: kRunHost[0]
   a.push(x86::r13); // callee-saved: pin for Alpha R16 (a0)
-  a.push(x86::r15); // callee-saved: pin for Alpha R27 (PV)
+  a.push(x86::r15); // callee-saved: kRunHost[1]
 #ifdef _WIN32
   a.push(x86::rsi); // callee-saved on Win64: pin for Alpha R29 (GP)
   a.push(x86::rdi); // callee-saved on Win64: pin for Alpha R0 (v0)
@@ -3440,9 +4167,7 @@ void CJitEngine::compile_block(
   // Load the global pins from regs[] on cold entry. Chained re-entry jumps to
   // `body` below, skipping this -- the pins stay live in x86 across the whole
   // chain, synced back at `done`.
-  a.mov(x86::r12, x86::qword_ptr(x86::rbx, 26 * 8)); // R26 (RA)
   a.mov(x86::r13, x86::qword_ptr(x86::rbx, 16 * 8)); // R16 (a0)
-  a.mov(x86::r15, x86::qword_ptr(x86::rbx, 27 * 8)); // R27 (PV)
   a.mov(x86::r14,
         x86::qword_ptr(x86::rbx, 30 * 8)); // R30 (SP) -- reclaimed r14
 #ifdef _WIN32
@@ -3473,16 +4198,12 @@ void CJitEngine::compile_block(
     a.mov(x86::qword_ptr(x86::rbp, m_off.state_pc), x86::r10);
   };
 
-  // Block register allocator: the 3 global pins (R26/R16/R27 -> r12/r13/r15,
+  // Block register allocator: the global pins (R16/SP -> r13/r14,
   // callee-saved, live across the chain) are the static binding today. Dynamic
   // next.
   RegAlloc ra;
-  for (int r = 0; r < 32; ++r)
-    ra.host[r] = -1;
-  ra.rax_holds = -1;
-  ra.host[kGlobalPins[0]] = (int)x86::r12.id();
-  ra.host[kGlobalPins[1]] = (int)x86::r13.id();
-  ra.host[kGlobalPins[2]] = (int)x86::r15.id();
+  ra.init(words, plen);
+  ra.host[kGlobalPin] = (int)x86::r13.id();
   ra.host[30] = (int)x86::r14.id(); // SP (reclaimed r14), all platforms
 #ifdef _WIN32
   ra.host[29] = (int)x86::rsi.id(); // GP (Win64)
@@ -3619,10 +4340,10 @@ void CJitEngine::compile_block(
       const bool lowbit = last_op == OP_BLBC || last_op == OP_BLBS;
       if (r == 31)
         a.xor_(x86::ecx, x86::ecx); // ZF=1, SF=OF=0: tests as zero
-      else if (ra.rax_holds == r || ra.host_of(r) >= 0) {
+      else if (ra.rax_holds == r || ra.value_of(r) >= 0) {
         const x86::Gp v = ra.rax_holds == r
                               ? x86::rax
-                              : x86::gpq((uint32_t)ra.host_of(r));
+                              : x86::gpq((uint32_t)ra.value_of(r));
         if (lowbit)
           a.test(v.r8(), imm(1));
         else
@@ -3732,9 +4453,7 @@ void CJitEngine::compile_block(
   // Sync the pins back to regs[] -- rbx still = regs (restored last), and every
   // dispatcher exit (fall-through or mid-block bail) reaches here, so regs[] is
   // live when we return.
-  a.mov(x86::qword_ptr(x86::rbx, 26 * 8), x86::r12); // R26 (RA)
   a.mov(x86::qword_ptr(x86::rbx, 16 * 8), x86::r13); // R16 (a0)
-  a.mov(x86::qword_ptr(x86::rbx, 27 * 8), x86::r15); // R27 (PV)
   a.mov(x86::qword_ptr(x86::rbx, 30 * 8), x86::r14); // R30 (SP)
 #ifdef _WIN32
   a.mov(x86::qword_ptr(x86::rbx, 29 * 8), x86::rsi); // R29 (GP)
@@ -3874,9 +4593,7 @@ void CJitEngine::compile_trace(TraceFragment *t, JitBlock **blocks,
   a.mov(x86::rbx, x86::gpq(gpa[1])); // regs
   a.mov(x86::qword_ptr(x86::rsp, 40),
         imm(0)); // chain count := 0 (reclaimed r14 -> stack slot)
-  a.mov(x86::r12, x86::qword_ptr(x86::rbx, 26 * 8)); // R26 (RA) pin
   a.mov(x86::r13, x86::qword_ptr(x86::rbx, 16 * 8)); // R16 (a0) pin
-  a.mov(x86::r15, x86::qword_ptr(x86::rbx, 27 * 8)); // R27 (PV) pin
   a.mov(x86::r14, x86::qword_ptr(x86::rbx, 30 * 8)); // R30 (SP) pin
 #ifdef _WIN32
   a.mov(x86::rsi, x86::qword_ptr(x86::rbx, 29 * 8)); // R29 (GP) pin
@@ -3892,12 +4609,8 @@ void CJitEngine::compile_trace(TraceFragment *t, JitBlock **blocks,
   // Block register allocator: the 3 global pins (static, live across the
   // trace). dynamic pool in future.
   RegAlloc ra;
-  for (int r = 0; r < 32; ++r)
-    ra.host[r] = -1;
-  ra.rax_holds = -1;
-  ra.host[kGlobalPins[0]] = (int)x86::r12.id();
-  ra.host[kGlobalPins[1]] = (int)x86::r13.id();
-  ra.host[kGlobalPins[2]] = (int)x86::r15.id();
+  ra.init(nullptr, 0); // no copies: a trace spans several blocks
+  ra.host[kGlobalPin] = (int)x86::r13.id();
   ra.host[30] = (int)x86::r14.id(); // SP (reclaimed r14), all platforms
 #ifdef _WIN32
   ra.host[29] = (int)x86::rsi.id(); // GP (Win64)
@@ -3970,10 +4683,7 @@ void CJitEngine::compile_trace(TraceFragment *t, JitBlock **blocks,
   }
 #endif
   a.bind(done);
-  a.mov(x86::qword_ptr(x86::rbx, 26 * 8),
-        x86::r12); // sync pins back to regs[] before returning
   a.mov(x86::qword_ptr(x86::rbx, 16 * 8), x86::r13);
-  a.mov(x86::qword_ptr(x86::rbx, 27 * 8), x86::r15);
   a.mov(x86::qword_ptr(x86::rbx, 30 * 8), x86::r14); // R30 (SP)
 #ifdef _WIN32
   a.mov(x86::qword_ptr(x86::rbx, 29 * 8), x86::rsi); // R29 (GP)

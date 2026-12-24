@@ -171,7 +171,9 @@ void CAlphaCPU::run() {
     for (;;) {
       if (StopThread)
         return;
-      const int budget = idle_spinning ? kIdleStepBudget : 2000;
+      // Instructions between looks at the clock and at idling: long batches
+      // when busy, as each one costs a trip out of the compiled code.
+      const int budget = idle_spinning ? kIdleStepBudget : 10000;
 #ifdef ES40_JIT
       jit_run(budget);
 #else
@@ -267,6 +269,7 @@ void CAlphaCPU::init() {
     o.check_int = (uint32_t)((char *)&state.check_int - (char *)this);
     o.check_timers = (uint32_t)((char *)&state.check_timers - (char *)this);
     o.link_from = (uint32_t)((char *)&m_link_from - (char *)this);
+    o.dpc_row = (uint32_t)((char *)&m_dpc_row[0] - (char *)this);
     o.fpen = (uint32_t)((char *)&state.fpen - (char *)this);
     o.exc_sum = (uint32_t)((char *)&state.exc_sum - (char *)this);
     o.f_base = (uint32_t)((char *)&state.f[0] - (char *)this);

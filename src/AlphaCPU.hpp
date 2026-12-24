@@ -471,6 +471,9 @@ private:
                            // [cpu + offset] by compiled code
   u64 m_jit_ctx = 0;       // jit_ctx(cm, asn0) of the running context
   int m_jit_spe = 0;       // I_CTL[SPE] the kseg blocks were entered under
+  // Byte offset of the page-cache row an access through each base register last
+  // used. Only a guess of where to look: the row's tag is always compared.
+  u32 m_dpc_row[32] = {};
   void *m_link_from =
       nullptr; // JitBlock* whose successor link the dispatcher should patch
   void jit_run(int budget);    // drives the ES40_JIT lane via the interpreter

@@ -278,6 +278,7 @@ public:
     // compiled epilogue checks before jumping on; link_from is where the
     // epilogue records a link-patch request.
     uint32_t jit_budget, check_int, check_timers, link_from;
+    uint32_t dpc_row; // u32[32]: page-cache row last used, per base register
     uint32_t exc_addr, pal_base,
         sde; // CALL_PAL: exc_addr save, PAL entry base, PALshadow enable
   };
@@ -449,6 +450,44 @@ public:
     int rax_holds; // guest GPR whose value currently lives in rax
                    // (value-forward), or -1
     int host_of(int r) const { return host[r]; }
+
+    // Copies of unpinned guest GPRs in spare host registers. regs[] in memory
+    // is always written too, so exits and helpers see the true value and a
+    // copy can be dropped at any time. Host ids, or -1.
+    int copy[32];
+    uint32_t row_ok; // guest base registers whose page-cache row is remembered
+    bool fp_ready; // FP is known to be enabled and EXC_SUM zero
+    // Runs of stack accesses: [0] loads, [1] stores. While on, a host register
+    // holds the page's host - va if the whole run is on one page, else 0.
+    struct Run {
+      bool on;
+      int disp, size; // of the access that was checked
+      int lo, hi;     // bytes covered, as offsets from SP
+    } run[2];
+    const uint32_t *words; // the block being compiled (null: make no copies)
+    uint32_t n_words;
+    int value_of(int r) const { return host[r] >= 0 ? host[r] : copy[r]; }
+    void drop_copies() {
+      for (int &c : copy)
+        c = -1;
+    }
+    void init(const uint32_t *w, uint32_t n) {
+      for (int &h : host)
+        h = -1;
+      drop_copies();
+      rax_holds = -1;
+      row_ok = 0;
+      fp_ready = false;
+      run[0] = run[1] = {};
+      words = w;
+      n_words = n;
+    }
+    uint32_t next_read(int r, uint32_t from) const; // op index, or kNever
+    bool base_used_again(int r, uint32_t from) const;
+    int stack_run(uint32_t from, bool write, int disp, int size, int *lo,
+                  int *hi) const;
+    int make_copy(int r, uint32_t i, uint32_t from); // host id, or -1
+    static constexpr uint32_t kNever = ~0u;
   };
 
   void emit_op(void *a, const uint8_t *gpa, void *done, const HelperSet &hs,
