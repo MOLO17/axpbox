@@ -350,10 +350,16 @@
   {                                                                            \
     phys_address = state.r[REG_2] + DISP_12;                                   \
     CSystem::CLLSCDRAMGuard _llsc_guard(cSystem, phys_address < dram_size);    \
-    state.r[REG_1] = READ_PHYS_NT(32);                                         \
-    state.r[REG_1] = sext_u64_32(                                              \
-        state.r[REG_1]); /* HW_LDL canonical longword (vmspal hw_ldl*/         \
-    cSystem->cpu_lock(state.iProcNum, phys_address, state.r[REG_1]);           \
+    phys_address = ALIGN_PHYS(4);                                              \
+    if (phys_address < dram_size)                                              \
+      state.r[REG_1] =                                                         \
+          cSystem->cpu_ll_ram(state.iProcNum, phys_address, 32);               \
+    else {                                                                     \
+      state.r[REG_1] = READ_PHYS_NT(32);                                       \
+    }                                                                          \
+    state.r[REG_1] = sext_u64_32(state.r[REG_1]); /* canonical longword */     \
+    if (phys_address >= dram_size)                                             \
+      cSystem->cpu_lock(state.iProcNum, phys_address, state.r[REG_1]);         \
     break;                                                                     \
   }                                                                            \
                                                                                \
@@ -414,8 +420,15 @@
   {                                                                            \
     phys_address = state.r[REG_2] + DISP_12;                                   \
     CSystem::CLLSCDRAMGuard _llsc_guard(cSystem, phys_address < dram_size);    \
-    state.r[REG_1] = READ_PHYS_NT(64);                                         \
-    cSystem->cpu_lock(state.iProcNum, phys_address, state.r[REG_1]);           \
+    phys_address = ALIGN_PHYS(8);                                              \
+    if (phys_address < dram_size)                                              \
+      state.r[REG_1] =                                                         \
+          cSystem->cpu_ll_ram(state.iProcNum, phys_address, 64);               \
+    else {                                                                     \
+      state.r[REG_1] = READ_PHYS_NT(64);                                       \
+    }                                                                          \
+    if (phys_address >= dram_size)                                             \
+      cSystem->cpu_lock(state.iProcNum, phys_address, state.r[REG_1]);         \
     break;                                                                     \
   }                                                                            \
                                                                                \
@@ -458,26 +471,20 @@
                                                                                \
   case 2: /* longword physical conditional */                                  \
     phys_address = state.r[REG_2] + DISP_12;                                   \
+    phys_address = ALIGN_PHYS(4);                                              \
     {                                                                          \
       u64 _stc_exp = 0;                                                        \
       bool _stc_same_address = false;                                          \
       CSystem::CLLSCDRAMGuard _llsc_guard(cSystem, phys_address < dram_size);  \
-      if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp,      \
-                                 &_stc_same_address)) {                        \
-        if (phys_address < dram_size) {                                        \
-          if (_stc_same_address)                                               \
-            state.r[REG_1] =                                                   \
-                dram_cas(dram_ptr, phys_address, _stc_exp, state.r[REG_1], 32) \
-                    ? 1                                                        \
-                    : 0;                                                       \
-          else {                                                               \
-            dram_write(dram_ptr, phys_address, 32, state.r[REG_1]);            \
-            state.r[REG_1] = 1;                                                \
-          }                                                                    \
-        } else {                                                               \
-          cSystem->WriteMem(phys_address, 32, state.r[REG_1], this);           \
-          state.r[REG_1] = 1;                                                  \
-        }                                                                      \
+      if (phys_address < dram_size)                                            \
+        state.r[REG_1] = cSystem->cpu_sc_ram(state.iProcNum, phys_address, 32, \
+                                             state.r[REG_1])                   \
+                             ? 1                                               \
+                             : 0;                                              \
+      else if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp, \
+                                      &_stc_same_address)) {                   \
+        cSystem->WriteMem(phys_address, 32, state.r[REG_1], this);             \
+        state.r[REG_1] = 1;                                                    \
       } else                                                                   \
         state.r[REG_1] = 0;                                                    \
     }                                                                          \
@@ -509,26 +516,20 @@
                                                                                \
   case 3: /* quadword physical conditional */                                  \
     phys_address = state.r[REG_2] + DISP_12;                                   \
+    phys_address = ALIGN_PHYS(8);                                              \
     {                                                                          \
       u64 _stc_exp = 0;                                                        \
       bool _stc_same_address = false;                                          \
       CSystem::CLLSCDRAMGuard _llsc_guard(cSystem, phys_address < dram_size);  \
-      if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp,      \
-                                 &_stc_same_address)) {                        \
-        if (phys_address < dram_size) {                                        \
-          if (_stc_same_address)                                               \
-            state.r[REG_1] =                                                   \
-                dram_cas(dram_ptr, phys_address, _stc_exp, state.r[REG_1], 64) \
-                    ? 1                                                        \
-                    : 0;                                                       \
-          else {                                                               \
-            dram_write(dram_ptr, phys_address, 64, state.r[REG_1]);            \
-            state.r[REG_1] = 1;                                                \
-          }                                                                    \
-        } else {                                                               \
-          cSystem->WriteMem(phys_address, 64, state.r[REG_1], this);           \
-          state.r[REG_1] = 1;                                                  \
-        }                                                                      \
+      if (phys_address < dram_size)                                            \
+        state.r[REG_1] = cSystem->cpu_sc_ram(state.iProcNum, phys_address, 64, \
+                                             state.r[REG_1])                   \
+                             ? 1                                               \
+                             : 0;                                              \
+      else if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp, \
+                                      &_stc_same_address)) {                   \
+        cSystem->WriteMem(phys_address, 64, state.r[REG_1], this);             \
+        state.r[REG_1] = 1;                                                    \
       } else                                                                   \
         state.r[REG_1] = 0;                                                    \
     }                                                                          \

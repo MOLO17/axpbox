@@ -31,6 +31,7 @@
 #include "TraceEngine.hpp"
 #include "i2c_spd.hpp"
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 #if !defined(INCLUDED_SYSTEM_H)
@@ -210,6 +211,9 @@ public:
   bool cpu_take_lock(int cpuid, u64 address, u64 *expected, bool *same_address);
   // exception/interrupt: drop the lock
   void cpu_clear_lock(int cpuid);
+  // The two halves for an aligned RAM location (raw, not sign-extended).
+  u64 cpu_ll_ram(int cpuid, u64 phys, int size);
+  bool cpu_sc_ram(int cpuid, u64 phys, int size, u64 value);
 
 private:
   u64 cchip_csr_read(u32 address, CSystemComponent *source);
@@ -240,6 +244,20 @@ private:
 
   int iNumCPUs;
   u64 cpu_lock_value[4]; // per-CPU LDx_L value, for same-address STx_C
+
+  // What the locked cache line held at the LDx_L (more than one CPU only).
+  struct alignas(64) SLLReservation {
+    u64 line[8];
+    u64 seq;
+    bool valid; // false: taken by cpu_lock() for an I/O or unaligned address
+  } ll_res[4]{};
+  // One counter per group of cache lines: +2 for every successful STx_C, odd
+  // while one is being decided.
+  static constexpr u32 LL_BUCKETS = 4096;
+  struct alignas(64) SLLBucket {
+    std::atomic<u64> seq{0};
+  };
+  std::unique_ptr<SLLBucket[]> ll_bucket{new SLLBucket[LL_BUCKETS]};
 
   // writer bit + active LL/SC operation count
   std::atomic<u32> cpu_llsc_dma_gate{0};

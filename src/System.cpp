@@ -429,6 +429,7 @@ void CSystem::pci_dma_write_leave() {
 // must not compare against the value loaded from the LDx_L address.
 
 void CSystem::cpu_lock(int cpuid, u64 address, u64 value) {
+  ll_res[cpuid].valid = false;
   state.cpu_lock_address[cpuid] = address;
   cpu_lock_value[cpuid] = value;
   state.cpu_lock_flags |= (1 << cpuid); // atomic fetch_or
@@ -448,6 +449,82 @@ bool CSystem::cpu_take_lock(int cpuid, u64 address, u64 *expected,
     *same_address = (state.cpu_lock_address[cpuid] == address);
   }
   return held;
+}
+
+// With more than one CPU, a STx_C has to fail when another CPU stored anywhere
+// in the locked line since the LDx_L. Catching that in the stores would slow
+// every one of them down, so the LDx_L keeps a copy of the line and the STx_C
+// compares it. A line that went back to its old contents is caught by the
+// bucket's counter if a STx_C did it (lock-free lists: A, B, A). Not caught: a
+// plain store to another word of the line in the few nanoseconds between the
+// compare and the write, and a plain store that puts the old contents back.
+u64 CSystem::cpu_ll_ram(int cpuid, u64 phys, int size) {
+  if (iNumCPUs <= 1 || (phys & (size / 8 - 1))) {
+    const u64 raw = dram_read((const char *)memory, phys, size);
+    cpu_lock(cpuid, phys, size == 32 ? sext_u64_32(raw) : raw);
+    return raw;
+  }
+
+  SLLReservation &r = ll_res[cpuid];
+  const u64 *line = (const u64 *)((const char *)memory + (phys & ~U64(63)));
+  // Counter first: a STx_C that finishes while we read makes ours fail.
+  r.seq = ll_bucket[(phys >> 6) & (LL_BUCKETS - 1)].seq.load(
+      std::memory_order_acquire);
+  // The locked word first. If another word changes while we copy, we keep its
+  // new value: that is the LDx_L taking place just after that store.
+  const int w = (int)((phys >> 3) & 7);
+  r.line[w] = std::atomic_load_explicit(
+      (const std::atomic<u64> *)&line[w], std::memory_order_acquire);
+  for (int i = 0; i < 8; i++)
+    if (i != w)
+      r.line[i] = std::atomic_load_explicit(
+          (const std::atomic<u64> *)&line[i], std::memory_order_acquire);
+  const u64 raw = dram_read((const char *)r.line, phys & 63, size);
+  cpu_lock(cpuid, phys, size == 32 ? sext_u64_32(raw) : raw);
+  r.valid = true;
+  return raw;
+}
+
+bool CSystem::cpu_sc_ram(int cpuid, u64 phys, int size, u64 value) {
+  u64 expected = 0;
+  bool same_address = false;
+  if (!cpu_take_lock(cpuid, phys, &expected, &same_address))
+    return false;
+
+  char *ram = (char *)memory;
+  const SLLReservation &r = ll_res[cpuid];
+  if (iNumCPUs <= 1 || !r.valid) {
+    if (same_address)
+      return dram_cas(ram, phys, expected, value, size);
+    dram_write(ram, phys, size, value);
+    return true;
+  }
+
+  std::atomic<u64> &seq = ll_bucket[(phys >> 6) & (LL_BUCKETS - 1)].seq;
+  if (r.seq & 1) // the line was being written when we loaded it
+    return false;
+  for (unsigned spins = 0;; ++spins) {
+    u64 cur = r.seq;
+    if (seq.compare_exchange_strong(cur, r.seq | 1, std::memory_order_acquire,
+                                    std::memory_order_relaxed))
+      break;
+    if (cur != (r.seq | 1))
+      return false; // another STx_C got there first
+    if ((spins & 63) == 63) // one is being decided; it may still fail
+      std::this_thread::yield();
+  }
+
+  const u64 *line = (const u64 *)(ram + (phys & ~U64(63)));
+  bool ok = true;
+  for (int i = 0; i < 8 && ok; i++)
+    ok = std::atomic_load_explicit((const std::atomic<u64> *)&line[i],
+                                   std::memory_order_acquire) == r.line[i];
+  // The word itself is compared and written in one step.
+  if (ok)
+    ok = dram_cas(ram, phys, dram_read((const char *)r.line, phys & 63, size),
+                  value, size);
+  seq.store(ok ? r.seq + 2 : r.seq, std::memory_order_release);
+  return ok;
 }
 
 /**

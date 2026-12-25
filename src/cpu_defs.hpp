@@ -645,12 +645,13 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
         DATA_PHYS(va + ii, ACCESS_READ, 0);                                    \
         dest |= (cSystem->ReadMem(phys_address, 8, this) << (ii * 8));         \
       }                                                                        \
+    } else if (phys_address < dram_size) {                                     \
+      dest = cSystem->cpu_ll_ram(state.iProcNum, phys_address, size);          \
     } else {                                                                   \
-      dest = (phys_address < dram_size                                         \
-                  ? dram_read(dram_ptr, phys_address, size)                    \
-                  : cSystem->ReadMem(phys_address, size, this));               \
+      dest = cSystem->ReadMem(phys_address, size, this);                       \
     }                                                                          \
-    cSystem->cpu_lock(state.iProcNum, phys_address, dest);                     \
+    if (pbc || phys_address >= dram_size)                                      \
+      cSystem->cpu_lock(state.iProcNum, phys_address, dest);                   \
   }
 
 #define READ_VIRT_F(va, size, dest, f)                                         \
@@ -684,12 +685,13 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
         aa |= (cSystem->ReadMem(phys_address, 8, this) << (ii * 8));           \
       }                                                                        \
       dest = f(aa);                                                            \
+    } else if (phys_address < dram_size) {                                     \
+      dest = f(cSystem->cpu_ll_ram(state.iProcNum, phys_address, size));       \
     } else {                                                                   \
-      dest = f((phys_address < dram_size                                       \
-                    ? dram_read(dram_ptr, phys_address, size)                  \
-                    : cSystem->ReadMem(phys_address, size, this)));            \
+      dest = f(cSystem->ReadMem(phys_address, size, this));                    \
     }                                                                          \
-    cSystem->cpu_lock(state.iProcNum, phys_address, dest);                     \
+    if (pbc || phys_address >= dram_size)                                      \
+      cSystem->cpu_lock(state.iProcNum, phys_address, dest);                   \
   }
 
 /**
@@ -736,23 +738,17 @@ inline u64 fsqrt64(u64 asig, s32 exp) {
     DATA_PHYS(_stc_va, ACCESS_WRITE, (size / 8) - 1);                          \
     CSystem::CLLSCDRAMGuard _llsc_guard(cSystem,                               \
                                         !pbc && phys_address < dram_size);     \
-    if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp,        \
-                               &_stc_same_address) &&                          \
-        !pbc) {                                                                \
+    if (!pbc && phys_address < dram_size) {                                    \
       LWR;                                                                     \
-      if (phys_address < dram_size) {                                          \
-        if (_stc_same_address)                                                 \
-          dest = dram_cas(dram_ptr, phys_address, _stc_exp, _stc_data, size)   \
-                     ? 1                                                       \
-                     : 0;                                                      \
-        else {                                                                 \
-          dram_write(dram_ptr, phys_address, size, _stc_data);                 \
-          dest = 1;                                                            \
-        }                                                                      \
-      } else {                                                                 \
-        cSystem->WriteMem(phys_address, size, _stc_data, this);                \
-        dest = 1;                                                              \
-      }                                                                        \
+      dest = cSystem->cpu_sc_ram(state.iProcNum, phys_address, size, _stc_data)\
+                 ? 1                                                           \
+                 : 0;                                                          \
+    } else if (cSystem->cpu_take_lock(state.iProcNum, phys_address, &_stc_exp, \
+                                      &_stc_same_address) &&                   \
+               !pbc) {                                                         \
+      LWR;                                                                     \
+      cSystem->WriteMem(phys_address, size, _stc_data, this);                  \
+      dest = 1;                                                                \
     } else                                                                     \
       dest = 0;                                                                \
   }

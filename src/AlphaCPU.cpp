@@ -2115,15 +2115,12 @@ int CAlphaCPU::jit_read_locked(CAlphaCPU *cpu, u64 va, int size_bits,
     *out = cpu->m_jit_vlog[cpu->m_jit_vlog_i++]; // the interp pass's (already
                                                  // sign-extended) value
   } else {
-    const u64 raw = dram_read(cpu->dram_ptr, phys, size_bits);
+    const u64 raw =
+        cpu->cSystem->cpu_ll_ram(cpu->state.iProcNum, phys, size_bits);
     *out = (size_bits == 32)
                ? sext_u64_32(raw)
                : raw; // LDL_L sign-extends; LDQ_L is the full quad
   }
-
-  // Establish the LL exclusive monitor (DO_LDx_L's READ_VIRT_LOCK_F makes the
-  // same cpu_lock call).
-  cpu->cSystem->cpu_lock(cpu->state.iProcNum, phys, *out);
   return 0;
 }
 
@@ -2394,18 +2391,16 @@ u64 CAlphaCPU::jit_stc(CAlphaCPU *cpu, u64 va, int size_bits, u64 value) {
     axp_recheck_write_slot(dpc, phys);
   }
 
+  CSystem::CLLSCDRAMGuard llsc_guard(cpu->cSystem, phys < cpu->dram_size);
+  if (phys < cpu->dram_size)
+    return cpu->cSystem->cpu_sc_ram(cpu->state.iProcNum, phys, size_bits, value)
+               ? 1
+               : 0;
   u64 expected = 0;
   bool same_address = false;
-  CSystem::CLLSCDRAMGuard llsc_guard(cpu->cSystem, phys < cpu->dram_size);
   if (!cpu->cSystem->cpu_take_lock(cpu->state.iProcNum, phys, &expected,
                                    &same_address))
     return 0; // lock lost -> SC fails
-  if (phys < cpu->dram_size) {
-    if (same_address)
-      return dram_cas(cpu->dram_ptr, phys, expected, value, size_bits) ? 1 : 0;
-    dram_write(cpu->dram_ptr, phys, size_bits, value);
-    return 1;
-  }
   cpu->cSystem->WriteMem(phys, size_bits, value, cpu); // MMIO conditional store
   return 1;
 }
