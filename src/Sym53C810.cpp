@@ -40,6 +40,9 @@
 // (between semaphore wakes). Real drivers never approach this.
 #define SYM_MAX_INSN_PER_BURST 100000
 
+// Instructions run directly in the register-writing thread at most.
+#define SYM_INLINE_INSN_BUDGET 500
+
 /// Register 00: SCNTL0: SCSI Control 0
 #define R_SCNTL0 0x00
 #define R_SCNTL0_ARB1 0x80
@@ -566,12 +569,16 @@ void CSym53C810::run() {
       state.insn_processed = 0; // fresh budget per SCRIPTS wake
       while (state.executing) {
         myRegLock->lock();
+        scripts_running = true;
         try {
-          execute();
+          if (state.executing) // may have been halted before we got the lock
+            execute();
         } catch (...) {
+          scripts_running = false;
           MUTEX_UNLOCK(myRegLock);
           throw;
         }
+        scripts_running = false;
         MUTEX_UNLOCK(myRegLock);
       }
     }
@@ -1316,7 +1323,7 @@ void CSym53C810::write_b_istat(u8 value) {
       R32(DSP) = state.wait_jump;
       state.wait_reselect = false;
       state.executing = true;
-      mySemaphore.set();
+      execute_scripts_inline();
     }
   }
 
@@ -1469,8 +1476,12 @@ void CSym53C810::write_b_dcntl(u8 value) {
 
   // start operation
   if (value & R_DCNTL_STD) {
+    // A start by the guest replaces a pending WAIT RESELECT. Register writes
+    // made by SCRIPTS belong to the program that is already running.
+    if (!scripts_running)
+      state.wait_reselect = false;
     state.executing = true;
-    mySemaphore.set();
+    execute_scripts_inline();
   }
 
   // IRQD bit...
@@ -1518,11 +1529,46 @@ void CSym53C810::write_b_stest3(u8 value) {
  **/
 void CSym53C810::post_dsp_write() {
   if (!TB_R8(DMODE, MAN)) {
+    if (!scripts_running)
+      state.wait_reselect = false;
     state.executing = true;
-    mySemaphore.set();
+    execute_scripts_inline();
 
     // printf("SYM: Execution started @ %08x.\n",R32(DSP));
   }
+}
+
+/**
+ * Start SCRIPTS in the thread that wrote the register (myRegLock held).
+ *
+ * The real controller starts fetching at once. Leaving that to the worker
+ * thread opens a window in which a later SIGP write overtakes the start and is
+ * consumed by clean-up code before the program reaches WAIT RESELECT. Data
+ * transfers (block moves) and long programs still go to the worker, so a guest
+ * CPU never waits for host disk I/O here.
+ **/
+void CSym53C810::execute_scripts_inline() {
+  if (scripts_running || !state.executing)
+    return;
+
+  scripts_running = true;
+  state.insn_processed = 0;
+  try {
+    while (state.executing && state.insn_processed < SYM_INLINE_INSN_BUDGET) {
+      u32 insn = 0;
+      do_pci_read(R32(DSP), &insn, 4, 1);
+      if ((insn >> 30) == 0) // block move
+        break;
+      execute();
+    }
+  } catch (...) {
+    scripts_running = false;
+    throw;
+  }
+  scripts_running = false;
+
+  if (state.executing)
+    mySemaphore.set();
 }
 
 /**
@@ -2865,8 +2911,12 @@ void CSym53C810::eval_interrupts() {
   }
 
   // Halt execution if will_halt is true.
-  if (will_halt)
+  if (will_halt) {
     state.executing = false;
+    // SIGP redirects only an active WAIT RESELECT, not one that an interrupt
+    // ended: a later program must not inherit its jump address.
+    state.wait_reselect = false;
+  }
 
   // Assert or de-assert the interrupt line as needed
   if (will_assert != state.irq_asserted) {

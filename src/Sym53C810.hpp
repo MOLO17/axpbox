@@ -111,6 +111,8 @@ private:
   std::atomic_bool myThreadDead{false};
   CSemaphore mySemaphore;
   CMutex *myRegLock;
+  bool scripts_running = false; ///< in execute(); protected by myRegLock
+  void execute_scripts_inline();
   bool StopThread;
 
   /// The state structure contains all elements that need to be saved to the
