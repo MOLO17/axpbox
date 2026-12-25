@@ -27,6 +27,7 @@ licences to use them.
 | CPU: sleep while every guest CPU is idle | An idle Tru64 no longer keeps one host core busy per emulated CPU. |
 | JIT: fewer host instructions per guest instruction | Guest registers stay in host registers, a run of stack accesses is checked once, and integer code is shorter. Loop-heavy code such as PL/SQL gains the most. |
 | JIT: compiled blocks go on past branches; one check per run for any base register | Compiled blocks are longer: they follow the usual path past a branch. Runs of loads and stores off any register are checked once. Inserts, updates and short SQL statements gain the most. |
+| System: decode the DIM2/DIM3 and DIR2/DIR3 addresses correctly | The SRM console no longer hangs with 3 or 4 CPUs. Starting CPU 2 used to wipe CPU 0's interrupt mask. |
 
 ## Build
 
@@ -76,6 +77,9 @@ sys0 = tsunami
   Tru64 here.
 - Two CPUs work: Tru64 starts the second CPU, and two Oracle sessions run
   in about half the time they take on one CPU.
+- Four CPUs work too: add `cpu2` and `cpu3` lines like the one for `cpu1`.
+  They help when more than two sessions work at once; see "Two or four
+  CPUs" below for the gain and the host cost.
 - Keep `timezone = "utc+48y"`. Tru64 counts the hardware clock's year from
   1952. Without this setting it reports "preposterous time in TOY clock" at
   boot and continues from the last time saved on disk, so its clock falls
@@ -169,6 +173,29 @@ the average seconds, lower is better:
 
 A single PL/SQL loop, cached table scans and text functions stayed about
 level.
+
+### Two or four CPUs
+
+The same build with 2 and with 4 emulated CPUs, two rounds each, with four
+Oracle sessions at once. `_spin_count` was 2000. Average seconds per
+session, lower is better:
+
+| Test, four sessions | 2 CPUs | 4 CPUs |
+|---|---|---|
+| SQL statements on different rows | 8.6 | 5.2 |
+| PL/SQL loop | 4.1 | 2.4 |
+| SQL statements on the same block | 14-23 | 9-18 |
+
+With one or two sessions there was no clear difference. An idle Tru64 with
+4 CPUs used about 29% of one host core, against 15% with 2. When any of
+them works, the others spin, so plan for one host core per emulated CPU.
+
+With 4 CPUs, four parallel runs of a set of jobs with known answers
+(compression, sort, sed, awk, bc, Perl) gave the right results, three
+parallel copies of a 400 MB data file were identical after a reboot, and
+Oracle's `dbv` found no corrupt blocks.
+
+### Earlier comparison
 
 Upstream against the first version, on an older Intel Xeon host from 2013:
 
