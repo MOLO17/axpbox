@@ -57,6 +57,12 @@ public:
   static constexpr uint32_t kMaxTraceExits =
       16; // guards / side-exits per trace
 
+  // Compiled blocks: at most this many ops, from this many source words (a
+  // block goes on past branches, see compile_block).
+  static constexpr uint32_t kMaxOps = 64;
+  static constexpr uint32_t kMaxSpan = 192;
+  static constexpr uint32_t kRunLens = 32;
+
   // Reclaim executable memory once compiled code passes this many bytes, rather
   // than tearing down the asmjit runtime on every flush (see flush()).
   static constexpr uint64_t kReclaimBytes = 128 * 1024 * 1024;
@@ -203,6 +209,9 @@ public:
                         // worth an asmjit compile)
     uint32_t hot; // dispatches since record; at the promote threshold -> form a
                   // trace
+#ifdef JIT_VERIFY
+    uint8_t op_at[kMaxOps]; // source word of each compiled op
+#endif
 #ifdef JIT_REGPROF
     uint64_t rp_hits; // REGPROF: block executions since record (body-entry inc
                       // -- counts chained runs)
@@ -438,6 +447,13 @@ public:
                      void *itof_helper, void *ftoi_helper, void *fltl_helper,
                      void *fp_read_helper, void *fp_write_helper,
                      void *fltv_helper);
+  // An interpreted pass through b ran n instructions up to a jump. Counts the
+  // pass; the lengths tell which way the branches in b mostly go.
+  inline uint32_t note_pass(JitBlock *b, uint32_t n) {
+    m_run_len[b - m_blocks][b->cold_runs % kRunLens] =
+        (uint8_t)(n < 255 ? n : 255);
+    return ++b->cold_runs;
+  }
   void flush();
 
   // Per-op codegen, shared by compile_block and compile_trace
@@ -457,15 +473,23 @@ public:
     int copy[32];
     uint32_t row_ok; // guest base registers whose page-cache row is remembered
     bool fp_ready; // FP is known to be enabled and EXC_SUM zero
-    // Runs of stack accesses: [0] loads, [1] stores. While on, a host register
-    // holds the page's host - va if the whole run is on one page, else 0.
+    // Runs of loads or stores through one base register. While on, run[0] and
+    // [1] have a host register, the others a stack slot, holding the page's
+    // host - va if the whole run is on one page, else 0.
+#ifdef _WIN32
+    static constexpr int kRuns = 2; // the slots are the callee's to use there
+#else
+    static constexpr int kRuns = 6;
+#endif
     struct Run {
-      bool on;
+      bool on, write;
+      int base;
       int disp, size; // of the access that was checked
-      int lo, hi;     // bytes covered, as offsets from SP
-    } run[2];
-    const uint32_t *words; // the block being compiled (null: make no copies)
+      int lo, hi;     // bytes covered, as offsets from the base
+    } run[kRuns];
+    const uint32_t *words; // the ops being compiled (null: make no copies)
     uint32_t n_words;
+    const uint64_t *pcs; // their virtual PCs (null: consecutive)
     int value_of(int r) const { return host[r] >= 0 ? host[r] : copy[r]; }
     void drop_copies() {
       for (int &c : copy)
@@ -478,14 +502,17 @@ public:
       rax_holds = -1;
       row_ok = 0;
       fp_ready = false;
-      run[0] = run[1] = {};
+      for (Run &r : run)
+        r = {};
       words = w;
       n_words = n;
+      pcs = nullptr;
     }
     uint32_t next_read(int r, uint32_t from) const; // op index, or kNever
     bool base_used_again(int r, uint32_t from) const;
-    int stack_run(uint32_t from, bool write, int disp, int size, int *lo,
-                  int *hi) const;
+    int base_run(uint32_t from, int base, bool write, int disp, int size,
+                 int *lo, int *hi) const;
+    int free_run(uint32_t from, int uses) const;
     int make_copy(int r, uint32_t i, uint32_t from); // host id, or -1
     static constexpr uint32_t kNever = ~0u;
   };
@@ -606,6 +633,7 @@ private:
   std::deque<LinkSlot> m_links;
   alignas(64) JumpEntry m_jump_cache[kJumpEntries] = {};
   JitBlock m_blocks[kCacheEntries];
+  uint8_t m_run_len[kCacheEntries][kRunLens]; // see note_pass()
   uint8_t m_victim[kCacheEntries / 2]; // per-set round-robin replacement way
   TraceFragment
       m_traces[kTraceEntries]; // M0+: the trace tier's cache (inert until M1)

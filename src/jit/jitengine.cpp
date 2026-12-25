@@ -1446,10 +1446,12 @@ bool CJitEngine::RegAlloc::base_used_again(int r, uint32_t from) const {
   return false;
 }
 
-// Later loads (or stores) through SP that the check made for one at `disp` can
-// cover: how many, and the bytes [lo, hi) they and it touch.
-int CJitEngine::RegAlloc::stack_run(uint32_t from, bool write, int disp,
-                                    int size, int *lo, int *hi) const {
+// Later loads (or stores) through register `base` that the check made for one
+// at `disp` can cover: how many, and the bytes [lo, hi) they and it touch.
+int CJitEngine::RegAlloc::base_run(uint32_t from, int base, bool write,
+                                   int disp, int size, int *lo, int *hi) const {
+  // A run that crosses a page is no use: be less greedy where that is likely.
+  const int reach = base == 30 ? 0x1000 : 0x400;
   int n = 0;
   *lo = disp;
   *hi = disp + size;
@@ -1465,7 +1467,9 @@ int CJitEngine::RegAlloc::stack_run(uint32_t from, bool write, int disp,
            : op == 0x0a               ? 1
                                       : 0;
     const int d = (int)(int16_t)(w & 0xffff);
-    if (sz && (w >> 16 & 31) == 30 && sz <= size && (d - disp) % sz == 0) {
+    if (sz && (int)(w >> 16 & 31) == base && sz <= size &&
+        (d - disp) % sz == 0 &&
+        std::max(*hi, d + sz) - std::min(*lo, d) <= reach) {
       ++n;
       *lo = std::min(*lo, d);
       *hi = std::max(*hi, d + sz);
@@ -1473,10 +1477,27 @@ int CJitEngine::RegAlloc::stack_run(uint32_t from, bool write, int disp,
     uint32_t rd, wr;
     bool calls;
     gpr_use(w, rd, wr, calls);
-    if ((wr >> 30 & 1) || calls)
+    if ((wr >> base & 1) || calls)
       break;
   }
   return n;
+}
+
+// A place for a run with `uses` accesses still to come: a free one, or that of
+// a run with fewer left. -1 if there is none.
+int CJitEngine::RegAlloc::free_run(uint32_t from, int uses) const {
+  int best = -1, fewest = uses;
+  for (int k = 0; k < kRuns; ++k) {
+    int lo, hi;
+    const Run &r = run[k];
+    const int left =
+        r.on ? base_run(from, r.base, r.write, r.disp, r.size, &lo, &hi) : 0;
+    if (left < fewest) {
+      best = k;
+      fewest = left;
+    }
+  }
+  return best;
 }
 
 // Give r a host register if it is read at or after `from`, taking one whose
@@ -1565,7 +1586,8 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
   // Accesses through the same base register mostly stay on one page, the stack
   // above all, so look in the row the last one used before computing it: that
   // also lets the CPU start the access before the address is known.
-  auto emit_probe = [&](const Label &slow, bool write, int amask, int base) {
+  auto emit_probe = [&](const Label &slow, bool write, int amask, int base,
+                        bool remember) {
     const uint32_t row = (write ? m_off.dpc_write_row : 0) +
                          (m_compile_cm ? m_off.dpc_user : 0);
     const auto last = x86::dword_ptr(x86::rbp, m_off.dpc_row + 4 * base);
@@ -1606,7 +1628,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     } else {
       a.cmp(tag, x86::r10);
       a.jne(slow);
-      if (base != 31 && regalloc.base_used_again(base, i + 1)) {
+      if (remember && base != 31 && regalloc.base_used_again(base, i + 1)) {
         a.mov(last, x86::r11d);
         regalloc.row_ok |= 1u << base;
       }
@@ -1621,6 +1643,10 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
   auto pin_id = [&](int r)
       -> int { // r -> its bound host reg id, or -1 = the state.r[] memory slot
     return regalloc.host_of(r);
+  };
+
+  auto pc_of = [&](uint32_t k) { // virtual PC of op k
+    return regalloc.pcs ? regalloc.pcs[k] : b->tag + 4 * (uint64_t)k;
   };
 
   int ra = (ins >> 21) & 0x1F;
@@ -1739,8 +1765,9 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     };
     auto written = [&](int r) { // r[r] changes: forget what depended on it
       regalloc.row_ok &= ~(1u << r);
-      if (r == 30)
-        regalloc.run[0].on = regalloc.run[1].on = false;
+      for (RegAlloc::Run &run : regalloc.run)
+        if (run.base == r)
+          run.on = false;
     };
     // Register to compute a new r[r] in: its pin, a copy, or RAX. May be the
     // register of a source of this op. Emits nothing.
@@ -1915,7 +1942,8 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.call(x86::rax);
       regalloc.drop_copies(); // they live in caller-saved registers
       regalloc.fp_ready = false;
-      regalloc.run[0].on = regalloc.run[1].on = false;
+      for (RegAlloc::Run &run : regalloc.run)
+        run.on = false;
     };
 
     auto with_size = [](x86::Mem m, uint32_t n) {
@@ -1925,27 +1953,37 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // Inline memory access, page cache permitting. access(m) emits it for host
     // address m, slow_path() the helper call for the va in RDX, which leaves
     // the block or falls through. Clobbers R10, R11 and RDX.
-    // A run of accesses through SP is checked once, by its first one.
+    // A run of accesses through one base register is checked once, by its first.
     auto inline_access = [&](bool write, int size, bool quad_align, int disp,
                              auto &&access, auto &&slow_path) {
       Label slow = a.new_label(), back = a.new_label();
-      RegAlloc::Run &run = regalloc.run[write];
-      const x86::Gp host = kRunHost[write];
       const auto at = x86::qword_ptr(x86::r11, x86::rdx);
-      const bool sp = rb == 30 && !quad_align;
-      if (sp && run.on && size <= run.size && (disp - run.disp) % size == 0 &&
-          disp >= run.lo && disp + size <= run.hi) {
+      const bool can_run = rb != 31 && !quad_align;
+      auto run_slot = [&](int k) { // for runs without a host register
+        return x86::qword_ptr(x86::rsp, 8 * (k - 2));
+      };
+      for (int k = 0; can_run && k < RegAlloc::kRuns; ++k) {
+        const RegAlloc::Run &run = regalloc.run[k];
+        if (!run.on || run.write != write || run.base != rb ||
+            size > run.size || (disp - run.disp) % size != 0 ||
+            disp < run.lo || disp + size > run.hi)
+          continue;
+        const int p = src_host(rb);
+        const x86::Gp base = p >= 0 ? x86::gpq((uint32_t)p) : x86::rdx;
+        if (p < 0)
+          a.mov(base, reg(rb));
+        const x86::Gp host = k < 2 ? kRunHost[k] : x86::r11;
+        if (k >= 2)
+          a.mov(host, run_slot(k));
         Label far = a.new_label();
         a.test(host, host);
         a.jz(far);
-        access(x86::qword_ptr(
-            host, x86::gpq((uint32_t)regalloc.host_of(30)), 0, disp));
+        access(x86::qword_ptr(host, base, 0, disp));
         const RegAlloc fast = regalloc;
         to_cold();
         a.bind(far); // the run crosses a page: check this one by itself
-        a.lea(x86::rdx, x86::qword_ptr(
-                            x86::gpq((uint32_t)regalloc.host_of(30)), disp));
-        emit_probe(slow, write, size - 1, 31);
+        a.lea(x86::rdx, x86::qword_ptr(base, disp));
+        emit_probe(slow, write, size - 1, 31, false);
         access(at);
         a.jmp(back);
         a.bind(slow);
@@ -1960,34 +1998,47 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       mov_reg_plus(x86::rdx, rb, disp);
       if (quad_align)
         a.and_(x86::rdx, imm(~(uint64_t)7));
-      int lo, hi;
-      const bool lead =
-          sp && (write || ra != 30) && // not if it loads SP
-          regalloc.stack_run(i + 1, write, disp, size, &lo, &hi) >= 2 &&
-          hi - lo <= 0x1000;
-      emit_probe(slow, write, size - 1, rb);
+      int lo = 0, hi = 0, lead = -1;
+      if (can_run && (write || ra != rb)) { // not if it loads its own base
+        const int uses =
+            regalloc.base_run(i + 1, rb, write, disp, size, &lo, &hi);
+        if (uses >= 2)
+          lead = regalloc.free_run(i + 1, uses);
+      }
+      emit_probe(slow, write, size - 1, rb, lead < 0);
       access(at);
-      if (lead) {
+      auto no_run = [&]() {
+        if (lead < 2)
+          a.xor_(kRunHost[lead].r32(), kRunHost[lead].r32());
+        else
+          a.mov(run_slot(lead), imm(0));
+      };
+      if (lead >= 0) {
         Label split = a.new_label(), whole = a.new_label();
         a.lea(x86::r10d, x86::qword_ptr(x86::rdx, lo - disp));
         a.and_(x86::r10d, imm(0x1fff));
         a.cmp(x86::r10d, imm(0x2000 - (hi - lo)));
-        a.mov(host, x86::r11);
+        if (lead < 2)
+          a.mov(kRunHost[lead], x86::r11);
+        else
+          a.mov(run_slot(lead), x86::r11);
         a.ja(split);
         to_cold();
         a.bind(split);
-        a.xor_(host.r32(), host.r32());
+        no_run();
         a.jmp(whole);
         to_hot();
         a.bind(whole);
-        run = {true, disp, size, lo, hi};
       }
+      // access() may have changed what is known, but not the base register
+      if (lead >= 0)
+        regalloc.run[lead] = {true, write, rb, disp, size, lo, hi};
       const RegAlloc fast = regalloc;
       to_cold();
       a.bind(slow);
       slow_path();
-      if (lead)
-        a.xor_(host.r32(), host.r32());
+      if (lead >= 0)
+        no_run();
       reload_copies(fast);
       a.jmp(back);
       to_hot();
@@ -2018,7 +2069,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         Label ok = a.new_label();
         a.test(x86::eax, x86::eax);
         a.jz(ok);
-        set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting load
+        set_pc(pc_of(i)); // resume at the faulting load
         a.mov(x86::eax, imm(i));          // this iteration: i instrs done
         a.add(x86::eax,
               x86::dword_ptr(x86::rsp, 40)); // + earlier chained iterations
@@ -2104,7 +2155,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         Label ok = a.new_label();
         a.test(x86::eax, x86::eax);
         a.jz(ok);
-        set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting store
+        set_pc(pc_of(i)); // resume at the faulting store
         a.mov(x86::eax, imm(i));          // this iteration: i instrs done
         a.add(x86::eax,
               x86::dword_ptr(x86::rsp, 40)); // + earlier chained iterations
@@ -2181,7 +2232,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         Label ok = a.new_label();
         a.test(x86::eax, x86::eax);
         a.jz(ok);
-        set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting FP mem op
+        set_pc(pc_of(i)); // resume at the faulting FP mem op
         a.mov(x86::eax, imm(i));
         a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
         a.jmp(done);
@@ -2208,7 +2259,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         a.mov(x86::qword_ptr(x86::rbp, m_off.exc_sum), imm(0));
         to_cold();
         a.bind(off);
-        set_pc(b->tag + 4 * (uint64_t)i);
+        set_pc(pc_of(i));
         a.mov(x86::eax, imm(i));
         a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
         a.jmp(done);
@@ -2252,7 +2303,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label nobail = a.new_label();
       a.test(x86::eax, imm(0x100)); // 0x100 = translation-fault bail
       a.jz(nobail);
-      set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting STx_C
+      set_pc(pc_of(i)); // resume at the faulting STx_C
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2310,7 +2361,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting HW_LD
+      set_pc(pc_of(i)); // resume at the faulting HW_LD
       a.mov(x86::eax, imm(i));          // this iteration: i instrs done
       a.add(x86::eax,
             x86::dword_ptr(x86::rsp, 40)); // + earlier chained iterations
@@ -2348,7 +2399,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting LDx_L
+      set_pc(pc_of(i)); // resume at the faulting LDx_L
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2382,7 +2433,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       emit_call(
           hw_mtpr_helper,
           {{JA_CPU, 0}, {JA_I32, (uint64_t)function}, {JA_GPZ, (uint64_t)rb}});
-      set_pc(b->tag + 4 * (uint64_t)(i + 1)); // next PC -> R10 + state.pc
+      set_pc(pc_of(i) + 4); // next PC -> R10 + state.pc
                                               // (PALmode bit preserved)
       continue;
     }
@@ -2405,7 +2456,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag + 4 * (uint64_t)i); // resume at the faulting HW_ST
+      set_pc(pc_of(i)); // resume at the faulting HW_ST
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2487,8 +2538,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag +
-             4 * (uint64_t)i); // FEN trap: resume here in the interpreter
+      set_pc(pc_of(i)); // FEN trap: resume here in the interpreter
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2506,8 +2556,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag +
-             4 * (uint64_t)i); // FEN trap: resume here in the interpreter
+      set_pc(pc_of(i)); // FEN trap: resume here in the interpreter
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2564,8 +2613,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.movq(x86::qword_ptr(x86::rbp, m_off.f_base + 8u * rc), x86::xmm0);
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag +
-             4 * (uint64_t)i); // resume this instruction in the interpreter
+      set_pc(pc_of(i)); // resume this instruction in the interpreter
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2642,7 +2690,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
              x86::xmm0); // f[Fc]
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2706,7 +2754,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
             x86::rax); // f[Fc]
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2777,7 +2825,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
              x86::xmm0); // S bits are valid T
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2812,7 +2860,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
              x86::xmm0);
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2858,7 +2906,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
             x86::rax); // store s64 bits
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2901,7 +2949,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
              x86::xmm0);
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2957,7 +3005,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
              x86::xmm0);
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -2973,8 +3021,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       Label ok = a.new_label();
       a.test(x86::eax, x86::eax);
       a.jz(ok);
-      set_pc(b->tag +
-             4 * (uint64_t)i); // FEN trap: resume here in the interpreter
+      set_pc(pc_of(i)); // FEN trap: resume here in the interpreter
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -3040,7 +3087,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
         a.jmp(fdone);
         a.bind(slow);
       }
-      a.mov(x86::r10, imm(b->tag + 4 * (uint64_t)i));
+      a.mov(x86::r10, imm(pc_of(i)));
       a.mov(x86::qword_ptr(x86::rbp, m_off.state_current_pc), x86::r10);
       emit_call(fltv_helper,
                 {{JA_CPU, 0}, {JA_I32, (uint64_t)ins}}); // jit_fltv(cpu, ins)
@@ -3049,8 +3096,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.jz(ok); // 0: no trap -> continue the block
       a.cmp(x86::eax, imm(2));
       a.je(trapped); // 2: arith trap -- GO_PAL already set state.pc
-      set_pc(b->tag +
-             4 * (uint64_t)i); // 1: FEN trap (op not run) -> resume this instr
+      set_pc(pc_of(i)); // 1: FEN trap (op not run) -> resume this instr
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -3068,7 +3114,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // R10 so the epilogue's cached link validates it (succ->tag == target),
     // chaining calls/returns/dispatch.
     if (op == OP_JMP) {
-      const uint64_t ret = b->tag + 4 * (uint64_t)(i + 1);
+      const uint64_t ret = pc_of(i) + 4;
       if (rb == 31)
         a.xor_(x86::r10d, x86::r10d);
       else
@@ -3104,8 +3150,8 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     // in R23 and the faulting PC in EXC_ADDR (per ENTER_NATIVE_CALL_PAL).
     if (op == OP_CALL_PAL) {
       const uint32_t func = ins & 0x1FFFFFFF;
-      const uint64_t cpc = b->tag + 4 * (uint64_t)i; // CALL_PAL address
-      const uint64_t ret = (b->tag + 4 * (uint64_t)(i + 1)) &
+      const uint64_t cpc = pc_of(i); // CALL_PAL address
+      const uint64_t ret = (pc_of(i) + 4) &
                            ~(uint64_t)2; // return addr (PC & ~2)
       const uint64_t voff = (uint64_t)0x2000 | ((uint64_t)(func & 0x80) << 5) |
                             ((uint64_t)(func & 0x3f) << 6) |
@@ -3148,7 +3194,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (is_fp_branch(op)) {
       const int64_t bdisp =
           (int64_t)((uint64_t)(ins & 0x1FFFFF) << 43) >> 43; // sext disp21
-      const uint64_t fall = b->tag + 4 * (uint64_t)(i + 1);
+      const uint64_t fall = pc_of(i) + 4;
       const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
       Label bail = a.new_label(), cont = a.new_label();
       if (!regalloc.fp_ready) { // FPSTART: FP disabled -> FEN trap (interp)
@@ -3195,8 +3241,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.mov(x86::qword_ptr(x86::rbp, m_off.state_pc), x86::r10);
       a.jmp(cont);
       a.bind(bail);
-      set_pc(b->tag +
-             4 * (uint64_t)i); // resume this instruction in the interpreter
+      set_pc(pc_of(i)); // resume this instruction in the interpreter
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -3207,7 +3252,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
     if (is_branch(op)) {
       const int64_t bdisp =
           (int64_t)((uint64_t)(ins & 0x1FFFFF) << 43) >> 43; // sext disp21
-      const uint64_t fall = b->tag + 4 * (uint64_t)(i + 1);
+      const uint64_t fall = pc_of(i) + 4;
       const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
       if (op == OP_BR || op == OP_BSR) { // Ra = return address; PC = target
         if (ra != 31) {
@@ -3738,7 +3783,7 @@ void CJitEngine::emit_op(void *a_ptr, const uint8_t *gpa, void *done_ptr,
       a.jo(ovf);
       to_cold();
       a.bind(ovf);
-      set_pc(b->tag + 4 * (uint64_t)i);
+      set_pc(pc_of(i));
       a.mov(x86::eax, imm(i));
       a.add(x86::eax, x86::dword_ptr(x86::rsp, 40));
       a.jmp(done);
@@ -4013,7 +4058,6 @@ void CJitEngine::compile_block(
   uint64_t phys = b->phys;
   if (b->n_instr == 0 || phys + (uint64_t)b->n_instr * 4 > dram_size)
     return;
-  const uint32_t *words = (const uint32_t *)(dram + phys); // x86 LE == Alpha LE
 
   // PALmode blocks (PC bit 0) remap R4-7/R20-23 to the shadow bank (see RREG);
   // reg() applies it.
@@ -4024,13 +4068,26 @@ void CJitEngine::compile_block(
   // words[] there would be the wrong instructions. (The page-crossing case
   // verify caught.)
   const uint64_t page_end = (phys & ~(uint64_t)0x1FFF) + 0x2000;
-  uint32_t plen = 0;
+  // The ops follow the path the interpreted passes mostly took: on past
+  // branches, forward only and within the page, leaving at the rarer side.
+  uint32_t plen = 0, words[kMaxOps], span = 0; // span: source words covered
+  uint64_t pcs[kMaxOps];
+  uint32_t at = 0; // word offset of the next op
+  const JitBlock *prof = b; // whose passes tell about the next branch
+  uint32_t prof_at = 0;     // and that block's word offset
   bool terminator_branch =
       false; // last instruction is a compiled terminator (sets its own PC)
   bool terminator_jmp =
       false; // ...and it's a computed jump (don't chain: targets vary)
-  while (plen < b->n_instr && plen < 64 &&
-         (phys + (uint64_t)plen * 4) < page_end) {
+  const uint32_t max_at = (uint32_t)std::min<uint64_t>(
+      std::min<uint64_t>(kMaxSpan, (page_end - phys) / 4),
+      (dram_size - phys) / 4);
+  // Decode and hash one snapshot: another CPU may be writing the page.
+  uint32_t src[kMaxSpan]; // x86 LE == Alpha LE
+  memcpy(src, dram + phys, max_at * 4);
+  while (plen < kMaxOps && at < max_at) {
+    words[plen] = src[at];
+    pcs[plen] = b->tag + 4 * (uint64_t)at;
     SafeOp sop = classify(words[plen], pal_block);
     if (sop == OP_NONE) { // uncompilable op ends the straight-line prefix
 #ifdef JIT_STATS
@@ -4074,21 +4131,61 @@ void CJitEngine::compile_block(
       break;
     }
     plen++;
-    if (is_terminator(sop)) { // branch or computed jump ends the block
+    span = ++at;
+    if (!is_terminator(sop))
+      continue;
+    int64_t next = -1; // word offset the path goes on at
+    if (is_branch(sop) && !is_fp_branch(sop) && plen < kMaxOps) {
+      const int64_t bdisp =
+          (int64_t)((uint64_t)(words[plen - 1] & 0x1FFFFF) << 43) >> 43;
+      const int64_t tgt = (int64_t)at + bdisp;
+      const bool ahead = tgt >= (int64_t)at && tgt < (int64_t)max_at;
+      if (sop == OP_BR || sop == OP_BSR) {
+        if (ahead)
+          next = tgt;
+      } else if (prof) {
+        uint32_t reached = 0, passed = 0;
+        const uint8_t *len = m_run_len[prof - m_blocks];
+        const uint32_t off = prof_at + at - 1;
+        for (uint32_t k = 0; k < std::min(prof->cold_runs, kRunLens); ++k) {
+          reached += len[k] > off;
+          passed += len[k] > off + 1;
+        }
+        if (reached >= 4 && 2 * passed >= reached)
+          next = at;
+        else if (reached >= 4 && ahead)
+          next = tgt;
+      }
+      if (next >= (int64_t)max_at)
+        next = -1;
+    }
+    if (next < 0) { // branch or computed jump ends the block
       terminator_branch = true;
       if (sop == OP_JMP || sop == OP_HW_RET)
         terminator_jmp = true;
       break;
     }
+    if (next != (int64_t)at) {
+      const uint64_t pc = b->tag + 4 * (uint64_t)next, ph = phys + 4 * next;
+      const JitBlock *w = &m_blocks[set_of(pc)];
+      prof = nullptr;
+      for (const JitBlock *c : {&w[0], &w[kWayStride]})
+        if (c->tag == pc && c->phys == ph)
+          prof = c;
+      prof_at = (uint32_t)-next; // so that prof_at + at counts from there
+      at = (uint32_t)next;
+    }
   }
 
-  // Hash before emitting: if another CPU writes the page meanwhile, the hash
-  // must be the one of the older bytes.
+  if (plen && !terminator_branch &&
+      is_terminator(classify(words[plen - 1], pal_block)))
+    terminator_branch = true; // went on past it, but found nothing to compile
   // Stop at the page end, like the compiled code: what follows in physical
   // memory is some unrelated page.
   const uint32_t n_hash =
-      (uint32_t)std::min<uint64_t>(b->n_instr, (page_end - phys) / 4);
-  const uint64_t sum = src_hash(dram + phys, n_hash);
+      plen ? span
+           : std::min<uint32_t>(b->n_instr, max_at);
+  const uint64_t sum = src_hash((const uint8_t *)src, n_hash);
   if (plen == 0) { // remembered, so that a rewrite of the page retries it
     m_pages[phys >> 13].recs.push_back(
         {b, nullptr, b->tag, phys, sum, n_hash});
@@ -4203,6 +4300,7 @@ void CJitEngine::compile_block(
   // next.
   RegAlloc ra;
   ra.init(words, plen);
+  ra.pcs = pcs;
   ra.host[kGlobalPin] = (int)x86::r13.id();
   ra.host[30] = (int)x86::r14.id(); // SP (reclaimed r14), all platforms
 #ifdef _WIN32
@@ -4227,14 +4325,26 @@ void CJitEngine::compile_block(
 #else
   const uint32_t n_ops = plen;
 #endif
-  for (uint32_t i = 0; i < n_ops; ++i)
-    emit_op(&a, gpa, &done, hs, pal_block, b, words[i], i, ra);
+  const uint64_t end_pc = pcs[plen - 1] + 4; // after the last op
 
   // Epilogue. Count this block's instructions, then chain into the next block
   // (staying in native code) or return to the dispatcher.
 #ifdef JIT_VERIFY
+  for (uint32_t i = 0; i < n_ops; ++i) {
+    emit_op(&a, gpa, &done, hs, pal_block, b, words[i], i, ra);
+    if (i + 1 < n_ops && is_branch(classify(words[i], pal_block))) {
+      // R10 holds the branch's next PC, already in state.pc.
+      Label stay = a.new_label();
+      a.mov(x86::rcx, imm(pcs[i + 1]));
+      a.cmp(x86::r10, x86::rcx);
+      a.je(stay);
+      a.mov(x86::eax, imm(i + 1));
+      a.jmp(done);
+      a.bind(stay);
+    }
+  }
   if (!terminator_branch && !terminator_jmp)
-    set_pc(b->tag + 4 * (uint64_t)plen);
+    set_pc(end_pc);
   a.add(x86::qword_ptr(x86::rsp, 40), imm(plen));
   a.mov(x86::eax, x86::dword_ptr(x86::rsp, 40));
 #else
@@ -4244,9 +4354,12 @@ void CJitEngine::compile_block(
     return m_off.jit_epoch + (is_kseg_va(target) ? 8u : 0u);
   };
   Label leave = a.new_label(); // state.pc is set: return the total count
-  std::vector<std::pair<LinkSlot *, size_t>> patches;
-  // Count this block before testing the branch condition (clobbers flags only).
-  a.add(x86::dword_ptr(x86::rsp, 40), imm(plen));
+  struct Patch {
+    LinkSlot *ls;
+    size_t at; // of the rel32, within its section
+    bool cold;
+  };
+  std::vector<Patch> patches;
   // Stop if the budget is used up or an interrupt/timer is pending. Needed
   // wherever a loop can close: backward and computed jumps. No interrupt is
   // taken in PALmode. Uses RCX, so a value forwarded in RAX lives on.
@@ -4268,7 +4381,7 @@ void CJitEngine::compile_block(
   };
   auto same_page = [&](uint64_t t) { return ((t ^ b->tag) >> 13) == 0; };
   auto is_backward = [&](uint64_t t) {
-    return t < b->tag + 4 * (uint64_t)plen;
+    return t < end_pc;
   };
   // Where an exit goes until it is linked: ask the dispatcher to link it.
   auto emit_miss = [&](LinkSlot *ls, const Label &miss, bool try_slot) {
@@ -4308,7 +4421,7 @@ void CJitEngine::compile_block(
     Label miss = a.new_label();
     if (same_page(target)) {
       a.jmp(miss);
-      patches.push_back({ls, a.offset() - 4});
+      patches.push_back({ls, a.offset() - 4, false});
       emit_miss(ls, miss, true);
       return;
     }
@@ -4320,65 +4433,112 @@ void CJitEngine::compile_block(
     emit_miss(ls, miss, false);
   };
 
+  // link = PC & ~3 (DO_BR)
+  auto emit_link_reg = [&](int r, uint64_t fall) {
+    if (r == 31)
+      return;
+    a.mov(x86::r10, imm(fall & ~(uint64_t)3));
+    if (ra.host_of(r) >= 0)
+      a.mov(x86::gpq((uint32_t)ra.host_of(r)), x86::r10);
+    else
+      a.mov(x86::qword_ptr(x86::rbx,
+                           ((pal_block && ((r & 0xc) == 0x4)) ? r + 32 : r) * 8),
+            x86::r10);
+  };
+  // Test r for a conditional branch and jump to `yes` if it is taken, or, with
+  // `invert`, if it is not. Changes flags only (and RCX for R31).
+  auto emit_cond = [&](SafeOp op, int r, bool invert, const Label &yes) {
+    const int slot = (pal_block && ((r & 0xc) == 0x4)) ? r + 32 : r;
+    const bool lowbit = op == OP_BLBC || op == OP_BLBS;
+    if (r == 31)
+      a.xor_(x86::ecx, x86::ecx); // ZF=1, SF=OF=0: tests as zero
+    else if (ra.rax_holds == r || ra.value_of(r) >= 0) {
+      const x86::Gp v =
+          ra.rax_holds == r ? x86::rax : x86::gpq((uint32_t)ra.value_of(r));
+      if (lowbit)
+        a.test(v.r8(), imm(1));
+      else
+        a.test(v, v);
+    } else if (lowbit)
+      a.test(x86::byte_ptr(x86::rbx, slot * 8), imm(1));
+    else
+      a.cmp(x86::qword_ptr(x86::rbx, slot * 8), imm(0));
+    x86::CondCode cc = op == OP_BEQ || op == OP_BLBC   ? x86::CondCode::kZ
+                       : op == OP_BNE || op == OP_BLBS ? x86::CondCode::kNZ
+                       : op == OP_BLT                  ? x86::CondCode::kS
+                       : op == OP_BGE                  ? x86::CondCode::kNS
+                       : op == OP_BLE                  ? x86::CondCode::kLE
+                                                       : x86::CondCode::kG;
+    a.j(invert ? x86::negate_cond(cc) : cc, yes);
+  };
+  for (uint32_t i = 0; i < n_ops; ++i) {
+    const SafeOp op = classify(words[i], pal_block);
+    if (i + 1 >= plen || !is_branch(op)) {
+      emit_op(&a, gpa, &done, hs, pal_block, b, words[i], i, ra);
+      continue;
+    }
+    // A branch the block goes on past.
+    const int r = (words[i] >> 21) & 0x1F;
+    const uint64_t fall = pcs[i] + 4;
+    if (op == OP_BR || op == OP_BSR) {
+      emit_link_reg(r, fall);
+      if (r != 31) {
+        ra.copy[r] = -1;
+        if (ra.rax_holds == r)
+          ra.rax_holds = -1;
+        ra.row_ok &= ~(1u << r);
+        for (RegAlloc::Run &run : ra.run)
+          if (run.base == r)
+            run.on = false;
+      }
+      continue;
+    }
+    const int64_t bdisp =
+        (int64_t)((uint64_t)(words[i] & 0x1FFFFF) << 43) >> 43;
+    const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
+    if (tgt == fall)
+      continue;
+    const bool stays = pcs[i + 1] == fall; // the path is the untaken side
+    const uint64_t out = stays ? tgt : fall;
+    Label side = a.new_label();
+    emit_cond(op, r, !stays, side);
+    LinkSlot *ls = new_link(out, phys >> 13);
+    Label miss = a.new_label(), stop = a.new_label();
+    to_cold();
+    a.bind(side);
+    a.add(x86::dword_ptr(x86::rsp, 40), imm(i + 1));
+    if (out < fall) {
+      emit_gate(stop);
+    }
+    a.long_().jmp(miss);
+    patches.push_back({ls, a.offset() - 4, true});
+    if (out < fall) {
+      a.bind(stop);
+      set_pc(out);
+      a.jmp(leave);
+    }
+    to_hot();
+    emit_miss(ls, miss, true);
+  }
+  // Count this block before testing the branch condition (clobbers flags only).
+  a.add(x86::dword_ptr(x86::rsp, 40), imm(plen));
+
   if (static_branch) {
     const uint32_t ins = words[plen - 1];
     const int r = (ins >> 21) & 0x1F;
     const int64_t bdisp = (int64_t)((uint64_t)(ins & 0x1FFFFF) << 43) >> 43;
-    const uint64_t fall = b->tag + 4 * (uint64_t)plen;
+    const uint64_t fall = end_pc;
     const uint64_t tgt = fall + (uint64_t)(bdisp * 4);
-    const int slot = (pal_block && ((r & 0xc) == 0x4)) ? r + 32 : r;
     if (last_op == OP_BR || last_op == OP_BSR) {
-      if (r != 31) { // link = PC & ~3 (DO_BR)
-        a.mov(x86::r10, imm(fall & ~(uint64_t)3));
-        if (ra.host_of(r) >= 0)
-          a.mov(x86::gpq((uint32_t)ra.host_of(r)), x86::r10);
-        else
-          a.mov(x86::qword_ptr(x86::rbx, slot * 8), x86::r10);
-      }
+      emit_link_reg(r, fall);
       emit_static_exit(tgt);
     } else {
-      const bool lowbit = last_op == OP_BLBC || last_op == OP_BLBS;
-      if (r == 31)
-        a.xor_(x86::ecx, x86::ecx); // ZF=1, SF=OF=0: tests as zero
-      else if (ra.rax_holds == r || ra.value_of(r) >= 0) {
-        const x86::Gp v = ra.rax_holds == r
-                              ? x86::rax
-                              : x86::gpq((uint32_t)ra.value_of(r));
-        if (lowbit)
-          a.test(v.r8(), imm(1));
-        else
-          a.test(v, v);
-      } else if (lowbit)
-        a.test(x86::byte_ptr(x86::rbx, slot * 8), imm(1));
-      else
-        a.cmp(x86::qword_ptr(x86::rbx, slot * 8), imm(0));
       Label taken = a.new_label();
-      switch (last_op) {
-      case OP_BEQ:
-      case OP_BLBC:
-        a.jz(taken);
-        break;
-      case OP_BNE:
-      case OP_BLBS:
-        a.jnz(taken);
-        break;
-      case OP_BLT:
-        a.js(taken);
-        break;
-      case OP_BGE:
-        a.jns(taken);
-        break;
-      case OP_BLE:
-        a.jle(taken);
-        break;
-      default: // OP_BGT
-        a.jg(taken);
-        break;
-      }
+      emit_cond(last_op, r, false, taken);
       if (same_page(tgt) && !is_backward(tgt)) {
         // The conditional jump itself is the exit.
         LinkSlot *ls = new_link(tgt, phys >> 13);
-        patches.push_back({ls, a.offset() - 4});
+        patches.push_back({ls, a.offset() - 4, false});
         emit_miss(ls, taken, true);
         emit_static_exit(fall);
       } else {
@@ -4443,7 +4603,7 @@ void CJitEngine::compile_block(
     a.jmp(leave);
     to_hot();
   } else {
-    emit_static_exit(b->tag + 4 * (uint64_t)plen);
+    emit_static_exit(end_pc);
   }
   to_cold();
   a.bind(leave);
@@ -4496,15 +4656,20 @@ void CJitEngine::compile_block(
   b->src_sum = sum; // source fingerprint (revalidate vs self-mod)
   b->hash_len = n_hash;     // freeze the hash extent (n_instr drifts)
   b->prefix_len = plen;
+#ifdef JIT_VERIFY
+  for (uint32_t i = 0; i < plen; ++i)
+    b->op_at[i] = (uint8_t)((pcs[i] - b->tag) / 4);
+#endif
   m_pages[phys >> 13].recs.push_back(
       {b, (void *)fn, b->tag, phys, sum, n_hash});
 #ifndef JIT_VERIFY
   for (const auto &pp : patches) {
-    uint8_t *at = (uint8_t *)(void *)fn + pp.second;
+    uint8_t *at = (uint8_t *)(void *)fn + pp.at +
+                  (pp.cold ? (size_t)cold_sec->offset() : 0);
     if (at[-1] != 0xE9 && !(at[-2] == 0x0F && (at[-1] & 0xF0) == 0x80))
       continue; // not a rel32 jump after all: leave it unpatched
-    pp.first->patch = at;
-    memcpy(&pp.first->orig, at, 4);
+    pp.ls->patch = at;
+    memcpy(&pp.ls->orig, at, 4);
   }
 #endif
   m_code_bytes += csz; // track for the reclaim threshold (see flush())
@@ -4527,9 +4692,8 @@ void CJitEngine::compile_block(
     printf("[JITMAP] %llx %llu %llx %u %u", (unsigned long long)(uintptr_t)fn,
            (unsigned long long)csz, (unsigned long long)b->tag, plen,
            (unsigned)body_off);
-    const uint32_t *w = (const uint32_t *)(dram + phys);
     for (uint32_t k = 0; k < plen && k < 24; ++k)
-      printf(" %08x", w[k]);
+      printf(" %08x", words[k]);
     printf("\n");
   }
 #endif

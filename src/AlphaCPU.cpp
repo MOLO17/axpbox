@@ -1032,6 +1032,8 @@ void CAlphaCPU::jit_run(int budget) {
       u32 cur_len = b->prefix_len; // current interpreted block's length + start
                                    // tag; step 3
       u64 cur_tag = b->tag; // advances these per segment across a fused trace
+      u32 n_path = 0; // ops run before leaving the compiled path
+      u32 vops[CJitEngine::kMaxOps] = {};
       u32 n_interp = 0; // ops the interp ran over the trace's fused span (vs
                         // t->code's done)
       bool clean = true;
@@ -1051,10 +1053,14 @@ void CAlphaCPU::jit_run(int budget) {
           vpc = cur_tag;
         }
         for (u32 k = 0; k < cur_len; ++k) {
+          // The compiled ops may skip source words (see compile_block).
+          const u32 wk = vtr ? k : b->op_at[k];
+          vpc = cur_tag + 4 * (u64)wk;
           // Compute the load's effective address from the live registers BEFORE
           // executing it (Rb may be the load's own dest), to compare against
           // the JIT.
-          const u32 ins = vw[k];
+          const u32 ins = vw[wk];
+          vops[k] = ins;
           const u32 opc = ins >> 26;
           const int lra = (ins >> 21) & 0x1F;
           // HW_LD physical (0x1b, func 0/1) is a load too: the compiled form
@@ -1160,8 +1166,7 @@ void CAlphaCPU::jit_run(int budget) {
             // dispatcher's !check_int guard handles that) legitimately differs,
             // so skip the compare instead of flagging a false mismatch.
             bool ok_branch = false;
-            if (k == cur_len - 1 &&
-                (opc == 0x30 || opc == 0x34 || (opc >= 0x38 && opc <= 0x3f))) {
+            if (opc == 0x30 || opc == 0x34 || (opc >= 0x38 && opc <= 0x3f)) {
               const int64_t bdisp =
                   (int64_t)((uint64_t)(ins & 0x1FFFFF) << 43) >> 43;
               const u64 tgt =
@@ -1181,8 +1186,13 @@ void CAlphaCPU::jit_run(int budget) {
             }
             if (!ok_branch)
               clean = false;
-            break;
           }
+          if (!clean)
+            break;
+          n_path = k + 1;
+          if (k + 1 < cur_len && !vtr &&
+              state.pc != cur_tag + 4 * (u64)b->op_at[k + 1])
+            break; // left the compiled path at a branch
           if (isld && vn < 64) {
             m_jit_vaddr[vn] = eva;
             m_jit_vlog[vn] =
@@ -1315,7 +1325,18 @@ void CAlphaCPU::jit_run(int budget) {
         const u32 done =
             b->code(this, jr); // also writes state.pc (the JIT's next PC)
         m_jit_vreplay = false;
-        if (!vtr && done == b->prefix_len) {
+        // Fewer ops than the interpreter ran is a bail (say, device space), but
+        // only a branch may end the block early otherwise.
+        const u32 last_opc = done && done <= n_path ? vops[done - 1] >> 26 : 0;
+        if (!vtr && (done > n_path || (done < n_path && last_opc >= 0x30 &&
+                                       state.pc != start_virt +
+                                                       4 * (u64)b->op_at[done])))
+          printf("[JIT][VERIFY] PATH MISMATCH at %016llx: interp=%u jit=%u "
+                 "plen=%u pc=%016llx\n",
+                 (unsigned long long)start_virt, n_path, done, b->prefix_len,
+                 (unsigned long long)state.pc);
+        if (!vtr && done == n_path) {
+          vw = vops;
           if (state.pc != interp_pc) {
             // Dump the JIT's source (DRAM at b->phys, vw[]) vs the icache (what
             // the interpreter actually fetches), word by word. If the middle
@@ -1365,8 +1386,7 @@ void CAlphaCPU::jit_run(int budget) {
                    (unsigned long long)start_virt, n_stores_interp,
                    m_jit_slog_i);
           cc_last_sync += std::chrono::nanoseconds(
-              m_jit->verify_compare(start_virt, state.r, jr, vw,
-                                    b->prefix_len) +
+              m_jit->verify_compare(start_virt, state.r, jr, vw, n_path) +
               g_diag_excluded_ns); // don't bill the verify progress-print OR
                                    // the PCI decode-off diag stall to the RPCC
           g_diag_excluded_ns =
@@ -1617,7 +1637,8 @@ void CAlphaCPU::jit_run(int budget) {
       // Tiered: interpret a block jit_compile_threshold() times before
       // paying for a compile (env AXP_JIT_THRESHOLD, default 32; 1 = old
       // compile-on-first-sight behaviour).
-      if (!nb->compiled && ++nb->cold_runs >= jit_compile_threshold()) {
+      if (!nb->compiled &&
+          m_jit->note_pass(nb, n) >= jit_compile_threshold()) {
         jit_mark_code(nb->phys, nb->n_instr); // before the bytes are read
         m_jit->set_compile_mode(state.cm);
         m_jit->compile_block(
