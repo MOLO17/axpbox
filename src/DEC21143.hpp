@@ -42,6 +42,8 @@
 #include "NetworkBackend.hpp"
 #include "PCIDevice.hpp"
 #include "base/Semaphore.hpp"
+#include <atomic>
+#include <mutex>
 
 /**
  * \brief Emulated DEC 21143 NIC device.
@@ -76,6 +78,7 @@ public:
   virtual void start_threads();
   virtual void stop_threads();
   void update_irq();
+  void csr5_update(u32 clear, u32 set);
 
 private:
   static int nic_num;
@@ -84,8 +87,7 @@ private:
   std::atomic_bool myThreadDead{false};
   bool StopThread;
   CSemaphore mySemaphore;
-  /** serializes NIC thread vs CPU-thread CSR access (recursive: nic_read /
-   * nic_write paths may re-enter through the interrupt plumbing) */
+  std::mutex irq_lock; ///< CSR5, interrupt line and irq_was_asserted
 
   u32 nic_read(u32 address, int dsize);
   void nic_write(u32 address, int dsize, u32 data);

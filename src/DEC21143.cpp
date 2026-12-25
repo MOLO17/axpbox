@@ -204,32 +204,12 @@ void CDEC21143::run() {
 
       receive_process();
 
-      bool asserted;
-
       if ((state.reg[CSR_OPMODE / 8] & OPMODE_ST))
         while (dec21143_tx())
           ;
 
-      /* Normal and Abnormal interrupt summary (align with 21143/QEMU). */
-      {
-        u32 ie = state.reg[CSR_STATUS / 8] & state.reg[CSR_INTEN / 8];
-        state.reg[CSR_STATUS / 8] &= ~(STATUS_NIS | STATUS_AIS);
-        /* NIS if any normal event is enabled + set */
-        if (ie & (STATUS_TI | STATUS_TU | STATUS_RI | STATUS_TM | STATUS_ER))
-          state.reg[CSR_STATUS / 8] |= STATUS_NIS;
-        /* AIS if any abnormal event is enabled + set */
-        if (ie & (STATUS_LC | STATUS_GPPI | STATUS_SE | STATUS_LNF |
-                  STATUS_ETI | STATUS_RWT | STATUS_RPS | STATUS_RU |
-                  STATUS_UNF | STATUS_LNPANC | STATUS_TJT | STATUS_TPS))
-          state.reg[CSR_STATUS / 8] |= STATUS_AIS;
-        asserted = (state.reg[CSR_STATUS / 8] & state.reg[CSR_INTEN / 8] &
-                    (STATUS_AIS | STATUS_NIS)) != 0;
-      }
-
-      if (asserted != state.irq_was_asserted) {
-        if (do_pci_interrupt(0, asserted))
-          state.irq_was_asserted = asserted;
-      }
+      // Summary bits and interrupt line: same path as the guest's CSR writes.
+      update_irq();
 
       mySemaphore.tryWait(10);
     }
@@ -683,12 +663,13 @@ void CDEC21143::nic_write(u32 address, int dsize, u32 data) {
     switch (regnr) {
     case CSR_STATUS / 8: /*  CSR5: Write-1-to-clear */
       /* Clear all write-1-to-clear events like QEMU. */
-      state.reg[regnr] &=
-          ~((u32)data &
-            (STATUS_TI | STATUS_TPS | STATUS_TU | STATUS_TJT | STATUS_LNPANC |
+      csr5_update(
+          (u32)data &
+              (STATUS_TI | STATUS_TPS | STATUS_TU | STATUS_TJT | STATUS_LNPANC |
              STATUS_UNF | STATUS_RI | STATUS_RU | STATUS_RPS | STATUS_RWT |
              STATUS_ETI | STATUS_LNF | STATUS_SE | STATUS_ER | STATUS_AIS |
-             STATUS_NIS | STATUS_GPPI | STATUS_LC));
+             STATUS_NIS | STATUS_GPPI | STATUS_LC),
+          0);
 #if defined(DEBUG_NIC_IRQ)
       printf("21143: CSR5 W1C=%08x -> CSR5=%08x CSR7=%08x\n", data,
              state.reg[CSR_STATUS / 8], state.reg[CSR_INTEN / 8]);
@@ -719,7 +700,7 @@ void CDEC21143::nic_write(u32 address, int dsize, u32 data) {
 
   case CSR_TXPOLL: /*  csr1  */
     /* CaVa interpretation... */
-    state.reg[CSR_STATUS / 8] &= ~STATUS_TU;
+    csr5_update(STATUS_TU, 0);
     state.tx.suspend = false;
     mySemaphore.tryWait(0);
     mySemaphore.set();
@@ -797,13 +778,13 @@ void CDEC21143::nic_write(u32 address, int dsize, u32 data) {
       if (data & OPMODE_ST) { // ST went high
         set_tx_state(STATUS_TS_SUSPENDED);
         /* transmitter running -> clear 'process stopped' */
-        state.reg[CSR_STATUS / 8] &= ~STATUS_TPS;
+        csr5_update(STATUS_TPS, 0);
         mySemaphore.tryWait(0);
         mySemaphore.set();
       } else { // ST went low
         set_tx_state(STATUS_TS_STOPPED);
         /* transmitter stopped -> advertise idle */
-        state.reg[CSR_STATUS / 8] |= STATUS_TPS;
+        csr5_update(0, STATUS_TPS);
       }
     }
 
@@ -811,13 +792,13 @@ void CDEC21143::nic_write(u32 address, int dsize, u32 data) {
     if ((data ^ oldreg) & OPMODE_SR) {
       if (data & OPMODE_SR) { // SR went high
         set_rx_state(STATUS_RS_WAIT);
-        state.reg[CSR_STATUS / 8] &= ~STATUS_RPS;
+        csr5_update(STATUS_RPS, 0);
         mySemaphore.tryWait(0);
         mySemaphore.set();
       } else { // SR went low
         /* BUGFIX: this must change the RX state, not TX */
         set_rx_state(STATUS_RS_STOPPED);
-        state.reg[CSR_STATUS / 8] |= STATUS_RPS;
+        csr5_update(0, STATUS_RPS);
         /* When receiver is stopped, drop any queued frames to avoid growth
          * while SR=0. */
         if (rx_queue) {
@@ -874,13 +855,11 @@ void CDEC21143::nic_write(u32 address, int dsize, u32 data) {
 }
 
 void CDEC21143::set_tx_state(int tx_state) {
-  state.reg[CSR_STATUS / 8] &= ~STATUS_TS;
-  state.reg[CSR_STATUS / 8] |= (tx_state & STATUS_TS);
+  csr5_update(STATUS_TS, tx_state & STATUS_TS);
 }
 
 void CDEC21143::set_rx_state(int rx_state) {
-  state.reg[CSR_STATUS / 8] &= ~STATUS_RS;
-  state.reg[CSR_STATUS / 8] |= (rx_state & STATUS_RS);
+  csr5_update(STATUS_RS, rx_state & STATUS_RS);
 }
 
 /**
@@ -1076,8 +1055,7 @@ void CDEC21143::complete_sia_autoneg() {
   state.reg[CSR_SIASTAT / 8] |=
       SIASTAT_ANS_FLPGOOD | SIASTAT_LPN | link_partner;
 
-  state.reg[CSR_STATUS / 8] &= ~STATUS_LNF;
-  state.reg[CSR_STATUS / 8] |= STATUS_LNPANC;
+  csr5_update(STATUS_LNF, STATUS_LNPANC);
 
   state.reg[CSR_OPMODE / 8] &= ~OPMODE_TTM;
   state.reg[CSR_OPMODE / 8] |=
@@ -1293,8 +1271,7 @@ int CDEC21143::dec21143_rx() {
   if (!(rdes0 & TDSTAT_OWN)) {
 
     // set recive buffers unavailable and receive state to suspended
-    state.reg[CSR_STATUS / 8] = (state.reg[CSR_STATUS / 8] & ~STATUS_RS) |
-                                STATUS_RU | STATUS_RS_SUSPENDED;
+    csr5_update(STATUS_RS, STATUS_RU | STATUS_RS_SUSPENDED);
     return 0; // indicate nothing was processed
   }
 
@@ -1397,13 +1374,11 @@ int CDEC21143::dec21143_rx() {
     // ^^ this is quite not possible in current code path...?
 
     // set receive interrupt and receive state to waiting-for-packet
-    state.reg[CSR_STATUS / 8] =
-        (state.reg[CSR_STATUS / 8] & ~STATUS_RS) | STATUS_RI | STATUS_RS_WAIT;
+    csr5_update(STATUS_RS, STATUS_RI | STATUS_RS_WAIT);
   }
 
   // Writeback rdes0, others are read-only
-  state.reg[CSR_STATUS / 8] =
-      (state.reg[CSR_STATUS / 8] & ~STATUS_RS) | STATUS_RS_CLOSE;
+  csr5_update(STATUS_RS, STATUS_RS_CLOSE);
   // respect DBO bit - swap descriptor byte order if needed
   {
     u32 w0 = rdes0;
@@ -1466,7 +1441,7 @@ int CDEC21143::dec21143_tx() {
     /* HRM 4.3.7.1: on fetching an unowned descriptor, the chip raises
      * STATUS_TU and moves to suspended state. Do this immediately, no
      * idle threshold. */
-    state.reg[CSR_STATUS / 8] |= STATUS_TU;
+    csr5_update(0, STATUS_TU);
     set_tx_state(STATUS_TS_SUSPENDED);
     state.tx.suspend = true;
     update_irq();
@@ -1514,7 +1489,7 @@ int CDEC21143::dec21143_tx() {
     SetupFilter();
 
     if (tdes1 & TDCTL_Tx_IC)
-      state.reg[CSR_STATUS / 8] |= STATUS_TI;
+      csr5_update(0, STATUS_TI);
 
     /*  Setup frame complete (HRM 4.2.3): clear OWN, set all other
         TDES0 bits to 1. TDES1/2/3 are driver-owned -- do not touch
@@ -1631,7 +1606,7 @@ int CDEC21143::dec21143_tx() {
 
       /*  Interrupt, if Tx_IC is set:  */
       if (tdes1 & TDCTL_Tx_IC)
-        state.reg[CSR_STATUS / 8] |= STATUS_TI;
+        csr5_update(0, STATUS_TI);
     }
 
     /*  We are done with this segment.  */
@@ -1918,6 +1893,7 @@ void CDEC21143::ResetNIC() {
   SetupFilter();
 
   // Real reset deasserts the interrupt line.
+  std::lock_guard<std::mutex> irq_guard(irq_lock);
   (void)do_pci_interrupt(0, false);
   state.irq_was_asserted = false;
 }
@@ -2007,26 +1983,35 @@ inline u32 CDEC21143::bswap32_local(u32 v) {
          ((v & 0x00ff0000U) >> 8) | ((v & 0xff000000U) >> 24);
 }
 
+/* CSR5 is changed by the NIC thread and by guest writes (write-1-to-clear) at
+   the same time: a plain read-modify-write can lose an event bit. */
+void CDEC21143::csr5_update(u32 clear, u32 set) {
+  std::lock_guard<std::mutex> irq_guard(irq_lock);
+  state.reg[CSR_STATUS / 8] = (state.reg[CSR_STATUS / 8] & ~clear) | set;
+}
+
 /* ----- IRQ recompute: set/clear INTx instantly (level-triggered) ----- */
 void CDEC21143::update_irq() {
-  /* Rebuild NIS/AIS like the background loop does, but do it now. */
-  const u32 csr5_before = state.reg[CSR_STATUS / 8];
+  // The NIC thread and the guest CPUs both get here. Deliver the line and
+  // remember its level as one step, or the two can end up different and an
+  // interrupt is lost or stays on.
+  std::lock_guard<std::mutex> irq_guard(irq_lock);
+
   const u32 csr7 = state.reg[CSR_INTEN / 8];
-
-  /* Summary recompute follows QEMU logic: only enabled events contribute. */
-  u32 ie = csr5_before & csr7;
-  u32 csr5 = csr5_before & ~(STATUS_NIS | STATUS_AIS);
-
   const u32 normal =
       (STATUS_TI | STATUS_TU | STATUS_RI | STATUS_TM | STATUS_ER);
   const u32 abnormal = (STATUS_LC | STATUS_GPPI | STATUS_SE | STATUS_LNF |
                         STATUS_ETI | STATUS_RWT | STATUS_RPS | STATUS_RU |
                         STATUS_UNF | STATUS_LNPANC | STATUS_TJT | STATUS_TPS);
+
+  /* Rebuild NIS/AIS (QEMU logic: only enabled events contribute). */
+  u32 csr5 = state.reg[CSR_STATUS / 8];
+  const u32 ie = csr5 & csr7;
+  csr5 &= ~(STATUS_NIS | STATUS_AIS);
   if (ie & normal)
     csr5 |= STATUS_NIS;
   if (ie & abnormal)
     csr5 |= STATUS_AIS;
-
   state.reg[CSR_STATUS / 8] = csr5;
 
   const bool asserted = (csr5 & csr7 & (STATUS_AIS | STATUS_NIS)) != 0;
