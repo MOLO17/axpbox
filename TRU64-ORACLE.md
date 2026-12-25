@@ -26,6 +26,7 @@ licences to use them.
 | JIT: fewer slow paths in system-call-heavy code | Kernel addresses, system-call exits and overflow-checking arithmetic stay in compiled code. Short SQL statements gain the most from it. |
 | CPU: sleep while every guest CPU is idle | An idle Tru64 no longer keeps one host core busy per emulated CPU. |
 | JIT: fewer host instructions per guest instruction | Guest registers stay in host registers, a run of stack accesses is checked once, and integer code is shorter. Loop-heavy code such as PL/SQL gains the most. |
+| JIT: compiled blocks go on past branches; one check per run for any base register | Compiled blocks are longer: they follow the usual path past a branch. Runs of loads and stores off any register are checked once. Inserts, updates and short SQL statements gain the most. |
 
 ## Build
 
@@ -90,10 +91,10 @@ sys0 = tsunami
 All results use the same Tru64 5.1B system and Oracle 9.2.0.1 database,
 with 2 emulated CPUs.
 
-Current version against the first version published here (up to "JIT:
+A later version against the first version published here (up to "JIT:
 share compiled blocks across processes"), on an Intel Xeon E5-2667 v4
-host. Average seconds, lower is better. These runs predate the last change in the
-table above ("fewer host instructions per guest instruction"):
+host. Average seconds, lower is better. These runs predate the last two
+changes in the table above, which are covered below:
 
 | Test | First version | Later version |
 |---|---|---|
@@ -108,16 +109,33 @@ table above ("fewer host instructions per guest instruction"):
 | Cached table scan | 2.29 | 0.99 |
 
 The host was shared and the versions ran hours apart (one run of the
-first, two of the current), so treat the gains as approximate.
+first, two of the later one), so treat the gains as approximate.
 
 An idle Tru64 with the database open used about 200% host CPU (two cores)
 before the idle change and 13-15% after it. On a busy host the test system
 used up to 62%. Benchmark times stayed the same.
 
-That last change was measured on a copy of the system, one benchmark run
-before it and two after. The PL/SQL loop took 29% less time, and the other
+"Fewer host instructions per guest instruction" was measured on a copy of
+the system, one benchmark run before it and two after. The PL/SQL loop took 29% less time, and the other
 tests 5-26% less. On the system in daily use the PL/SQL loop also got
 faster, but short SQL statements showed no clear gain.
+
+"Compiled blocks go on past branches" was measured on a copy of the system
+against the version just before it, in four alternated rounds. Median of
+the average seconds, lower is better:
+
+| Test | Before | After | Change |
+|---|---|---|---|
+| Insert 20,000 rows | 0.84 | 0.63 | -25% |
+| SQL statements, one session | 1.48 | 1.15 | -22% |
+| Update 20,000 rows | 1.86 | 1.44 | -22% |
+| SQL statements, two sessions | 2.68 | 2.11 | -21% |
+| PL/SQL loop, two sessions | 0.35 | 0.29 | -19% |
+| Statement parsing | 1.45 | 1.29 | -11% |
+| Sort | 0.76 | 0.70 | -8% |
+
+A single PL/SQL loop, cached table scans and text functions stayed about
+level.
 
 Upstream against the first version, on an older Intel Xeon host from 2013:
 
@@ -132,8 +150,8 @@ The database was created on this setup (catalog and catproc VALID, no
 invalid objects), and the data survived database and system restarts with
 no errors in the Oracle alert log. In the JIT's check mode
 (`-DCMAKE_CXX_FLAGS=-DJIT_VERIFY`), the current version booted Tru64 and
-ran the whole Oracle benchmark: about 20 billion compiled-block runs per
-CPU were compared against the interpreter with no mismatches. Check mode
+ran the whole Oracle benchmark: 1.377 billion compiled-block runs were
+compared against the interpreter with no mismatches. Check mode
 leaves out the direct memory shortcuts, so the normal build was tested
 separately: three parallel copies of a 400 MB data file were identical
 after a reboot, and Oracle's `dbv` found no corrupt blocks in the system, undo
