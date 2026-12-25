@@ -86,6 +86,39 @@ sys0 = tsunami
   While one of them works, the others still use a full host core each. To
   turn this off, set `idle_sleep = false` on each CPU.
 
+## Oracle setting for two CPUs
+
+Sessions that work on separate tables, or on different rows of one table,
+run side by side at full speed. Sessions that keep reading the same data
+block compete for its latch (`cache buffers chains`). Our database's
+default for `_spin_count` was 64: Oracle retried a busy latch 64 times,
+then slept for about 20 ms. With 2000 retries the sleeps nearly disappear:
+
+| Test (median seconds, lower is better) | 64 | 2000 |
+|---|---|---|
+| SQL statements, two sessions on the same block | 1.54 | 0.93 |
+| SQL statements, one session | 1.17 | 1.21 |
+| Update 20,000 rows | 1.53 | 1.54 |
+
+The settings were alternated on one running system, with 12-16 timings
+each. The one-session differences are within the noise. With 2000, a few
+two-session timings took over twice as long. One-session timings in the
+same round were slow too, so we suspect the shared host, but have not
+proven it.
+
+To change it as SYSDBA, without a restart:
+
+```sql
+alter system set "_spin_count"=2000 scope=both;
+```
+
+`scope=both` needs an spfile. If the database starts from an `init.ora`
+file, use `scope=memory` and add `_spin_count=2000` to that file. To undo
+it, set the value back to 64 the same way.
+
+This is a hidden parameter, which Oracle normally wants changed only on
+the advice of its support.
+
 ## Results
 
 All results use the same Tru64 5.1B system and Oracle 9.2.0.1 database,
